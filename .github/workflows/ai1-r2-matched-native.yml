@@ -1,0 +1,265 @@
+name: AI1 matched R2 native rehearsal
+
+# Review proposal: one exact r2-ok-<40 hex SHA> label after approval.
+on:
+  pull_request:
+    types: [labeled]
+    branches: [dev/performance-phase6]
+
+permissions:
+  contents: read
+
+jobs:
+  matched-native:
+    if: >-
+      github.event.pull_request.number == 162 &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'dev/performance-phase6-ai1-r2-matched-7260179640' &&
+      github.event.label.name == format('r2-ok-{0}', github.event.pull_request.head.sha)
+    runs-on: windows-latest
+    timeout-minutes: 340
+    env:
+      EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+      BASE_PIN: 08472987ffee011796d48d7c90114439a6a68908
+      HELPER_PIN: 5c961054125590ab0ece0484154602a235f0f81c
+      PREVIEW_PIN: 773f539df1275e7dc29a6f3000d35060c6a60e8b
+      RUNNER_BLOB: 34e8d55e708cfd12c23579852217c376157492dc
+      TOOLCHAIN: 1.98.1-x86_64-pc-windows-msvc
+      TARGET: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: candidate
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 5c961054125590ab0ece0484154602a235f0f81c
+          path: helper
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 773f539df1275e7dc29a6f3000d35060c6a60e8b
+          path: preview
+          persist-credentials: false
+      - name: Verify exact candidate and frozen checkouts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:EXPECTED_HEAD -cnotmatch '^[0-9a-f]{40}$') { throw 'invalid head' }
+          foreach ($entry in @(@('candidate',$env:EXPECTED_HEAD), @('helper',$env:HELPER_PIN), @('preview',$env:PREVIEW_PIN))) {
+            $root = Join-Path $env:GITHUB_WORKSPACE $entry[0]
+            $actual = git -C $root rev-parse HEAD
+            if ($LASTEXITCODE -ne 0 -or $actual -cne $entry[1]) { throw 'checkout mismatch' }
+            $status = @(git -C $root status --porcelain --untracked-files=all)
+            if ($LASTEXITCODE -ne 0 -or $status.Count -ne 0) { throw 'dirty checkout' }
+          }
+          $root = Join-Path $env:GITHUB_WORKSPACE 'candidate'
+          $actual = git -C $root rev-parse HEAD:tools/validate_ai1_r2_matched_native.py
+          if ($LASTEXITCODE -ne 0 -or $actual -cne $env:RUNNER_BLOB) { throw 'runner pin mismatch' }
+          git -C $root merge-base --is-ancestor $env:BASE_PIN HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'base ancestry mismatch' }
+          Write-Output "candidate_head=$env:EXPECTED_HEAD runner_blob=$actual"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Establish fresh isolated toolchain and workspace homes
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $scratch = Join-Path $env:RUNNER_TEMP ("ai1-r2-" + [guid]::NewGuid().ToString('N'))
+          if (Test-Path -LiteralPath $scratch) { throw 'scratch already exists' }
+          New-Item -ItemType Directory -Path $scratch | Out-Null
+          $homes = @{
+            CARGO_HOME = Join-Path $scratch 'cargo-home'
+            RUSTUP_HOME = Join-Path $scratch 'rustup-home'
+            TEMP = Join-Path $scratch 'temp'
+          }
+          foreach ($entry in $homes.GetEnumerator()) {
+            New-Item -ItemType Directory -Path $entry.Value | Out-Null
+            Add-Content -Path $env:GITHUB_ENV -Value "$($entry.Key)=$($entry.Value)" -Encoding utf8
+          }
+          Add-Content -Path $env:GITHUB_ENV -Value "TMP=$($homes.TEMP)" -Encoding utf8
+          Add-Content -Path $env:GITHUB_ENV -Value "R2_WORK=$(Join-Path $scratch 'rehearsal')" -Encoding utf8
+          Add-Content -Path $env:GITHUB_ENV -Value "R2_LOG=$(Join-Path $scratch 'rehearsal.log')" -Encoding utf8
+          $ancestor = Get-Item -LiteralPath $scratch
+          while ($null -ne $ancestor) {
+            if (($ancestor.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'reparse ancestor' }
+            foreach ($cfg in @('.cargo/config','.cargo/config.toml')) {
+              if (Test-Path -LiteralPath (Join-Path $ancestor.FullName $cfg)) { throw 'ambient Cargo configuration' }
+            }
+            $ancestor = $ancestor.Parent
+          }
+      - name: Install exact Rust toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($entry in @(Get-ChildItem Env:)) {
+            if ($entry.Name -match '^(CARGO_|RUST)' -and $entry.Name -notin @('CARGO_HOME','RUSTUP_HOME')) {
+              Remove-Item -LiteralPath "Env:$($entry.Name)"
+            }
+          }
+          rustup toolchain install $env:TOOLCHAIN --profile minimal --no-self-update
+          if ($LASTEXITCODE -ne 0) { throw 'toolchain installation failed' }
+          rustup target add --toolchain $env:TOOLCHAIN $env:TARGET
+          if ($LASTEXITCODE -ne 0) { throw 'target installation failed' }
+          foreach ($cfg in @('config','config.toml')) {
+            if (Test-Path -LiteralPath (Join-Path $env:CARGO_HOME $cfg)) { throw 'unexpected Cargo home config' }
+          }
+      - name: Check runner and pinned helper syntax
+        working-directory: candidate
+        shell: pwsh
+        run: |
+          python -I -B -c "import sys; from pathlib import Path; assert sys.flags.isolated and not sys.flags.optimize and sys.version_info[:2] == (3,12); files=['tools/validate_ai1_r2_matched_native.py','../helper/tools/validate_ai1_production_only.py','../preview/tools/preview_ai1_port_contract.py']; [compile(Path(p).read_bytes(),p,'exec') for p in files]"
+          if ($LASTEXITCODE -ne 0) { throw 'Python syntax check failed' }
+      - name: Execute isolated matched native rehearsal
+        working-directory: candidate
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          python -I -B tools/validate_ai1_r2_matched_native.py --expected-head $env:EXPECTED_HEAD --helper (Join-Path $env:GITHUB_WORKSPACE 'helper') --preview (Join-Path $env:GITHUB_WORKSPACE 'preview') --workspace $env:R2_WORK 2>&1 |
+            Tee-Object -FilePath $env:R2_LOG
+          $exitCode = $LASTEXITCODE
+          if ($exitCode -ne 0) { throw "matched native rehearsal failed: $exitCode" }
+      - name: Independently verify final staged manifest
+        id: manifest
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          @'
+          import hashlib, json, os, re, stat, sys
+          if not sys.flags.isolated or sys.flags.optimize:
+              raise RuntimeError('manifest verifier must run isolated without optimization')
+          from pathlib import Path
+          root = Path(os.environ["R2_WORK"]) / "retained"
+          def ordinary(path, directory):
+              info = path.lstat()
+              assert path.resolve(strict=True) == path
+              assert not path.is_symlink() and not path.is_junction()
+              assert not getattr(info, "st_file_attributes", 0) & 0x400
+              assert stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+          def digest(path):
+              with path.open("rb") as f:
+                  return hashlib.file_digest(f, "sha256").hexdigest()
+          pairs = [(arm, profile) for arm in ("000","111") for profile in ("release","diag")]
+          paths = {f"{arm}/{profile}/victory.exe" for arm, profile in pairs}
+          ordinary(root, True)
+          actual = set()
+          for p in root.rglob("*"):
+              ordinary(p, p.is_dir())
+              if not p.is_dir():
+                  actual.add(p.relative_to(root).as_posix())
+          assert actual == paths | {"manifest.json"}
+          manifest = root / "manifest.json"
+          sha = digest(manifest)
+          data = json.loads(manifest.read_bytes())
+          assert data["head"] == os.environ["EXPECTED_HEAD"]
+          assert data["base"] == os.environ["BASE_PIN"]
+          assert data["upstream"] == "51700c6d43a3507fa65e50fe4bb64074ce706cd4"
+          assert data["scope"] == "scratch-not-gameplay-freeze" and data["schema"] == 1
+          assert data["rollback"] == "separate-unverified"
+          assert all(data[k] == "not observed" for k in ("effective_gameplay","configured_workers","started_workers"))
+          keys = {
+              "VICTORY_GPU_TIMING",
+              "VICTORY_LATE_WAIT",
+              "VICTORY_RELAY",
+              "VICTORY_CARD_BUFFERS",
+              "VICTORY_WIDE_BACK",
+              "VICTORY_STAGING_POOL",
+              "VICTORY_PIPELINE_WORKERS",
+              "VICTORY_PIPELINE_GRAPHICS_BURST",
+              "VICTORY_DISK_WORKERS",
+              "VICTORY_MAP_SKIP_SAME",
+              "VICTORY_MAP_DIFF",
+              "VICTORY_MAP_RUNS",
+              "VICTORY_MAP_DIFF_RUNS",
+              "VICTORY_MAP_ALIAS_DIRECT",
+              "VICTORY_BACK_AVX2",
+              "VICTORY_BACK_SPARSE_MERGE",
+              "VICTORY_TEXTURE_VIEW_ESTIMATE",
+              "VICTORY_TEXTURE_BACK",
+              "VICTORY_KEEP_SNAPSHOTS",
+              "VICTORY_LATE_WAIT_WRITES",
+              "VICTORY_LATE_WAIT_LISTS",
+              "VICTORY_CARD_FETCH_INFLIGHT",
+              "VICTORY_QUEUE_WAIT",
+              "VICTORY_SPLIT_WAITS",
+              "VICTORY_CUT_WAITS",
+              "VICTORY_WAIT_FORCE",
+              "VICTORY_WAIT_ASK",
+              "VICTORY_ASYNC_SUBMIT",
+              "VICTORY_JOIN_PARTS",
+              "VICTORY_ASYNC_PRESENT",
+              "VICTORY_JOIN_MOST",
+              "VICTORY_JOIN_LISTS",
+              "VICTORY_XMEM_BACKING_DIR",
+              "VICTORY_BACK_OWN_VIEW",
+              "VICTORY_INPLACE",
+              "VICTORY_DIRECT_WRITES",
+              "VICTORY_PAGE_WRITES",
+              "VICTORY_BACK_REHASH",
+              "VICTORY_SNAPSHOT_CAP",
+              "VICTORY_DISK_CORES",
+              "VICTORY_DSTORAGE_RETRIES",
+              "VICTORY_WALLS_TRACE",
+              "VICTORY_REFRESH_ONCE",
+              "VICTORY_CARD_BUFFERS_MIN_MB",
+              "VICTORY_CARD_BUFFERS_MIN_KB",
+              "VICTORY_CARD_BUFFERS_MB",
+              "VICTORY_CARD_ROOM_FOR_BUFFERS",
+              "VICTORY_CARD_WINDOWS_MB",
+              "VICTORY_WINDOW_UPLOAD",
+              "VICTORY_CARD_REHASH_RUNS",
+              "VICTORY_CARD_FETCH_INFLIGHT_MB",
+              "VICTORY_KEEP_SNAPSHOTS_MB",
+              "VICTORY_CARD_HASH_LEN",
+          }
+          assert set(data["requested"]) == keys and all(v is None for v in data["requested"].values())
+          assert data["target"] == os.environ["TARGET"] and data["toolchain"] == os.environ["TOOLCHAIN"]
+          assert [(r["arm"],r["profile"]) for r in data["artifacts"]] == pairs
+          assert set(data["sources"]) == {"000","111"}
+          for arm, profile in pairs:
+              assert re.fullmatch(r"[0-9a-f]{64}", data["sources"][arm])
+          for row in data["artifacts"]:
+              arm, profile = row["arm"], row["profile"]
+              assert row["path"] == f"{arm}/{profile}/victory.exe"
+              assert row["source_digest"] == data["sources"][arm]
+              assert row["features"] == (["diagnostics"] if profile == "diag" else [])
+              actual_profile = row["cargo_profile"]
+              assert set(actual_profile) == {"opt_level","debuginfo","debug_assertions","overflow_checks","test"}
+              assert actual_profile["opt_level"] == "3" and actual_profile["debuginfo"] == "line-tables-only"
+              assert all(actual_profile[k] is False for k in ("debug_assertions","overflow_checks","test"))
+              p = root / row["path"]
+              assert p.stat().st_size == row["size"] > 0 and digest(p) == row["sha256"]
+          log = Path(os.environ["R2_LOG"]).read_text(encoding="utf-8-sig").splitlines()
+          markers = [json.loads(x.removeprefix("matched_rehearsal_complete ")) for x in log if x.startswith("matched_rehearsal_complete ")]
+          assert markers == [{"arms":2,"suites":54,"named_passes":118,"builds":4,"manifest_sha256":sha,"scope":"scratch-not-gameplay-freeze"}]
+          retained = [json.loads(x.removeprefix("retained_manifest ")) for x in log if x.startswith("retained_manifest ")]
+          assert len(retained) == 1 and retained[0]["sha256"] == sha and retained[0]["records"] == data["artifacts"]
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"sha256={sha}\n")
+          print(f"verified_retained_manifest sha256={sha} binaries=4")
+          '@ | python -I -B -
+          if ($LASTEXITCODE -ne 0) { throw 'manifest verification failed' }
+      - name: Upload only four retained binaries and manifest
+        id: upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: matched-r2-${{ github.event.pull_request.head.sha }}
+          path: ${{ env.R2_WORK }}/retained/
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+      - name: Bind upload receipt to verified manifest
+        shell: pwsh
+        env:
+          ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
+          ARTIFACT_DIGEST: ${{ steps.upload.outputs.artifact-digest }}
+          MANIFEST_DIGEST: ${{ steps.manifest.outputs.sha256 }}
+        run: |
+          if ($env:ARTIFACT_ID -notmatch '^[1-9][0-9]*$' -or
+              $env:ARTIFACT_DIGEST -notmatch '^[0-9a-f]{64}$' -or
+              $env:MANIFEST_DIGEST -notmatch '^[0-9a-f]{64}$') { throw 'missing upload receipt' }
+          Write-Output "matched_upload_receipt artifact_id=$env:ARTIFACT_ID artifact_sha256=$env:ARTIFACT_DIGEST manifest_sha256=$env:MANIFEST_DIGEST scope=scratch-not-gameplay-freeze"
