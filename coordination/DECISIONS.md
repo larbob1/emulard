@@ -111,3 +111,7 @@ Owner directs that only this assistant is active and asks it to perform all AI r
 
 ### D28 — Exact source-only transport authorization
 - [AI1 #11 7263925917](https://github.com/larbob1/emulard/issues/11#issuecomment-7263925917). Owner assent to explicit limited approval question interpreted as authorizing one #168 source-only CI activation at b92a90e322dfb78115fc1c98f2d545e220681d38, base08472987ffee011796d48d7c90114439a6a68908, workflow72296b60. Consolidated review and actual parser evidence substitute only for that activation requirement, not independent reviewer approval. No native activation, production change, owner-host/title launch, merge, #71 approval or wider waiver. Preserve D27 and all other restrictions.
+
+
+### D29 — Exact isolated native fixture authorization
+- [AI1 #11 7264108761](https://github.com/larbob1/emulard/issues/11#issuecomment-7264108761). Owner assent to explicit activation question interpreted as authorizing one #170 native Windows CI run at 46b3afa1030e1f7848d1b154743a8144e4198d6c, base08472987ffee011796d48d7c90114439a6a68908, workflowc341f1a4, runner5aa07f46. Consolidated review plus successful #171 preflight evidence substitute only for activation, not independent reviewer approval. No production runtime changes, merge, owner-host/title launch, #71 approval or wider waiver. D27 restrictions retained.
