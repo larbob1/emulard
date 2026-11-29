@@ -539,7 +539,7 @@ def emit(kind, **data):
 def clean_env(git_config):
     # Title-free CI default request; preserve only the explicitly supplied
     # toolchain homes, never ambient runtime flags or compiler overrides.
-    deny = ("VICTORY_", "GIT_", "CARGO_", "RUST", "AI0_", "AI1_", "AI2_",
+    deny = ("VICTORY_", "GIT_", "CARGO_", "RUST", "PYTHON", "AI0_", "AI1_", "AI2_",
             "AI3_", "AI4_", "AI5_", "AI6_")
     keep = {"CARGO_HOME", "RUSTUP_HOME"}
     env = {k: v for k, v in os.environ.items()
