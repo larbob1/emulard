@@ -930,6 +930,92 @@ def select_binary_receipt(objects, package_id, spec, features):
     return obj
 
 
+def cargo_output_stat(path):
+    info = path.lstat()
+    need(path.resolve(strict=True) == path and not path.is_symlink()
+         and not path.is_junction()
+         and not getattr(info, "st_file_attributes", 0) & 0x400,
+         "nonordinary Cargo output")
+    # This exception applies only to the exact Cargo-produced executable
+    # and its verified same-profile deps alias, never to source or staging.
+    need(stat.S_ISREG(info.st_mode) and info.st_ino != 0
+         and info.st_size > 0 and info.st_nlink in (1, 2),
+         f"unexpected Cargo output stat: mode={info.st_mode} nlink={info.st_nlink} size={info.st_size}")
+    return info
+
+
+def output_signature(info):
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mode,
+            info.st_nlink, info.st_mtime_ns)
+
+
+def cargo_output(target, profile, value):
+    need(profile in ("release", "diag"), "unexpected Cargo profile")
+    path = Path(value)
+    expected = target / TARGET / profile / "victory.exe"
+    need(path.is_absolute() and ".." not in path.parts and path == expected,
+         "unexpected Cargo executable path")
+    ordinary(target, True)
+    ordinary(target / TARGET, True)
+    ordinary(expected.parent, True)
+    info = cargo_output_stat(path)
+    alias = None
+    if info.st_nlink == 2:
+        deps = expected.parent / "deps"
+        ordinary(deps, True)
+        matches = []
+        for item in deps.iterdir():
+            if re.fullmatch(r"victory-[0-9a-f]+\.exe", item.name):
+                other = item.lstat()
+                if (other.st_dev, other.st_ino) == (info.st_dev, info.st_ino):
+                    matches.append(item)
+        need(len(matches) == 1, "missing or ambiguous Cargo deps hardlink")
+        alias = matches[0]
+        need(output_signature(cargo_output_stat(alias)) == output_signature(info),
+             "Cargo deps alias stat mismatch")
+    sha = file_hash(path)
+    need(output_signature(cargo_output_stat(path)) == output_signature(info),
+         "Cargo output changed while hashing")
+    if alias is not None:
+        need(file_hash(alias) == sha and
+             output_signature(cargo_output_stat(alias)) == output_signature(info)
+             and output_signature(cargo_output_stat(path)) == output_signature(info),
+             "Cargo deps alias changed while hashing")
+    return {"path": str(path), "alias": str(alias) if alias else None,
+            "identity": [info.st_dev, info.st_ino], "size": info.st_size,
+            "mode": info.st_mode, "nlink": info.st_nlink,
+            "mtime_ns": info.st_mtime_ns, "sha256": sha}
+
+
+def copy_cargo_output(target, profile, value, dest):
+    before = cargo_output(target, profile, value)
+    ordinary(dest.parent, True)
+    with Path(before["path"]).open("rb") as src, dest.open("xb") as dst:
+        need(output_signature(os.fstat(src.fileno())) ==
+             output_signature(cargo_output_stat(Path(before["path"]))),
+             "opened Cargo source identity mismatch")
+        shutil.copyfileobj(src, dst, 1024 * 1024)
+    after = cargo_output(target, profile, value)
+    need(after == before, "Cargo source changed during copy")
+    copied, info = raw_child(dest.parent, str(dest))
+    sha = file_hash(copied)
+    need(info.st_size == before["size"] and sha == before["sha256"]
+         and [info.st_dev, info.st_ino] != before["identity"]
+         and output_signature(ordinary(copied, False)) == output_signature(info),
+         "independent Cargo evidence copy mismatch")
+    emit("cargo_output_provenance", profile=profile, output=before,
+         independent_path=str(copied), independent_identity=[info.st_dev, info.st_ino],
+         sha256=sha, size=info.st_size)
+    return before, copied, info
+
+
+def verify_cargo_origin(work, artifact):
+    target = work / (artifact["arm"] + "-" + artifact["profile"])
+    origin = artifact["cargo_output"]
+    need(cargo_output(target, artifact["profile"], origin["path"]) == origin,
+         "final Cargo origin drift")
+
+
 def build_profile(root, target, profile, env, arm, source_digest):
     need(not target.exists(), "build target already exists")
     feature_args = ["--features", "diagnostics"] if profile == "diag" else []
@@ -953,19 +1039,22 @@ def build_profile(root, target, profile, env, arm, source_digest):
     print(p.stderr.decode("utf-8", "backslashreplace"), flush=True)
     objects = [json.loads(line) for line in p.stdout.splitlines() if line.strip()]
     obj = select_binary_receipt(objects, package["id"], spec, features)
-    path, info = raw_child(target, obj["executable"])
-    need(path == target / TARGET / profile / "victory.exe",
-         "unexpected output profile path")
-    sha = file_hash(path)
-    after = ordinary(path, False)
-    need(info.st_size > 0 and
-         (after.st_dev, after.st_ino, after.st_size) ==
-         (info.st_dev, info.st_ino, info.st_size) and file_hash(path) == sha,
-         "unstable binary bytes or identity")
+    copy_root = target.parent / "verified-outputs"
+    copy_root.mkdir(exist_ok=True)
+    ordinary(copy_root, True)
+    arm_root = copy_root / arm
+    arm_root.mkdir(exist_ok=True)
+    ordinary(arm_root, True)
+    profile_root = arm_root / profile
+    profile_root.mkdir()
+    origin, path, info = copy_cargo_output(target, profile, obj["executable"],
+                                           profile_root / "victory.exe")
+    sha = origin["sha256"]
     artifact = {"name": EXPECTED_BIN, "arm": arm, "profile": profile,
                 "source_digest": source_digest, "path": str(path), "sha256": sha,
                 "size": info.st_size, "identity": [info.st_dev, info.st_ino],
-                "features": features, "cargo_profile": obj["profile"]}
+                "features": features, "cargo_profile": obj["profile"],
+                "cargo_output": origin}
     emit("binary_receipt", arm=arm, profile=profile, args=args,
          package=package["id"], declared_bins=[EXPECTED_BIN],
          source_digest=source_digest, artifacts=[artifact], toolchain=TOOLCHAIN,
@@ -989,12 +1078,14 @@ def stage_manifest(work, artifacts, head, sources, env):
         rel = f"{arm}/{profile}/victory.exe"
         dest = stage / rel
         dest.parent.mkdir(parents=True)
+        verify_cargo_origin(work, artifact)
         source, info = raw_child(work, artifact["path"])
         need([info.st_dev, info.st_ino] == artifact["identity"]
              and info.st_size == artifact["size"]
              and file_hash(source) == artifact["sha256"], "prestage artifact drift")
         with source.open("rb") as src, dest.open("xb") as dst:
             shutil.copyfileobj(src, dst, 1024 * 1024)
+        verify_cargo_origin(work, artifact)
         staged, statinfo = raw_child(stage, str(dest))
         need(statinfo.st_size == artifact["size"]
              and file_hash(staged) == artifact["sha256"], "staged bytes mismatch")
@@ -1098,6 +1189,7 @@ def main():
          and len({a["path"] for a in artifacts}) == len(artifacts),
          "aliased build artifacts")
     for artifact in artifacts:
+        verify_cargo_origin(work, artifact)
         path = Path(artifact["path"])
         info = ordinary(path, False)
         need([info.st_dev, info.st_ino] == artifact["identity"]
