@@ -115,3 +115,7 @@ Owner directs that only this assistant is active and asks it to perform all AI r
 
 ### D29 — Exact isolated native fixture authorization
 - [AI1 #11 7264108761](https://github.com/larbob1/emulard/issues/11#issuecomment-7264108761). Owner assent to explicit activation question interpreted as authorizing one #170 native Windows CI run at 46b3afa1030e1f7848d1b154743a8144e4198d6c, base08472987ffee011796d48d7c90114439a6a68908, workflowc341f1a4, runner5aa07f46. Consolidated review plus successful #171 preflight evidence substitute only for activation, not independent reviewer approval. No production runtime changes, merge, owner-host/title launch, #71 approval or wider waiver. D27 restrictions retained.
+
+
+### D29 amendment — Corrected exact native activation
+- [AI1 #11 7264131329](https://github.com/larbob1/emulard/issues/11#issuecomment-7264131329). Owner assent to corrected activation question renews one isolated native CI activation at 64190f4a60228a9f33d783457019e00fa8a8646b, unchanged base08472987ffee011796d48d7c90114439a6a68908, runner5aa07f46, workflow631687a1 (sole prefix correction). Old head activation failed before execution. Prior D29 limits unchanged; no production, merge or owner-host/title launch.
