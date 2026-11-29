@@ -112,7 +112,9 @@ fn project_one(map: Map<'_>, cursor: u64, stop: u64, budget: &mut Budget) -> Opt
             }
             let p = found?;
             let within = cursor % PAGE;
-            let physical = p.index.checked_mul(PAGE)?.checked_add(within)?;
+            let page_base = p.index.checked_mul(PAGE)?;
+            if page_base.checked_add(PAGE)? > p.backing.extent { return None; }
+            let physical = page_base.checked_add(within)?;
             Some(Fragment { logical: cursor, len: (stop - cursor).min(PAGE - within),
                 backing: p.backing, physical })
         }
@@ -153,7 +155,7 @@ fn certify(proof: Proof<'_>, live: &[Backing], budget: &mut Budget) -> Option<Ve
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Relation { Disjoint, Overlap, Unknown }
 #[derive(Debug)]
-struct Report { complete: bool, overlap_witness: bool, relation: Relation, counts: Counts }
+struct Report { coverage_complete: bool, overlap_witness: bool, relation: Relation, counts: Counts }
 fn compare(a: Fragment, b: Fragment) -> Relation {
     if a.backing.domain != b.backing.domain { return Relation::Unknown; }
     if a.backing.identity != b.backing.identity { return Relation::Disjoint; }
@@ -173,17 +175,19 @@ fn append_proof(p: Proof<'_>, live: &[Backing], b: &mut Budget, output: &mut Vec
 }
 // Protected rows are the independently supplied required roster; each must
 // carry both roles. Writers=None means unknown roster, Some(empty) explicitly
-// models a complete empty writer roster. This does NOT establish real exclusion.
-fn classify(protected: &[Protected<'_>], writers: Option<&[Proof<'_>]>,
+// models a complete empty writer roster. Quantifies only protected x external
+// writer fragments; internal protected aliases are outside this relation.
+// Coverage completeness does not imply every comparison is decidable.
+fn classify_external_writers(protected: &[Protected<'_>], writers: Option<&[Proof<'_>]>,
             live: &[Backing], cap: Limits) -> Report {
     let mut b = Budget { cap, used: Counts::default() };
-    let mut complete = !protected.is_empty() && writers.is_some();
+    let mut coverage_complete = !protected.is_empty() && writers.is_some();
     let writers = writers.unwrap_or(&[]);
     let mut left = Vec::new();
     let mut right = Vec::new();
     let row_count = protected.len().checked_mul(2).and_then(|n| n.checked_add(writers.len()));
     if row_count.and_then(|n| b.rows(n)).is_none() {
-        return Report { complete: false, overlap_witness: false, relation: Relation::Unknown, counts: b.used };
+        return Report { coverage_complete: false, overlap_witness: false, relation: Relation::Unknown, counts: b.used };
     }
     let mut prior = None;
     for pair in protected {
@@ -193,22 +197,22 @@ fn classify(protected: &[Protected<'_>], writers: Option<&[Proof<'_>]>,
         if h.key.role != Role::HostSource || g.key.role != Role::GuestDestination ||
             order != (g.key.occurrence, g.key.row) || h.len != g.len ||
             prior.is_some_and(|x| x >= order) {
-            complete = false;
+            coverage_complete = false;
             continue;
         }
         prior = Some(order);
-        complete &= append_proof(pair.host, live, &mut b, &mut left);
-        complete &= append_proof(pair.guest, live, &mut b, &mut left);
+        coverage_complete &= append_proof(pair.host, live, &mut b, &mut left);
+        coverage_complete &= append_proof(pair.guest, live, &mut b, &mut left);
     }
     let mut prior_writer = None;
     for &p in writers {
         let k = p.expected.key;
         if k.role != Role::Writer || prior_writer.is_some_and(|x| x >= k) {
-            complete = false;
+            coverage_complete = false;
             continue;
         }
         prior_writer = Some(k);
-        complete &= append_proof(p, live, &mut b, &mut right);
+        coverage_complete &= append_proof(p, live, &mut b, &mut right);
     }
     let mut comparable = b.pairs(left.len(), right.len()).is_some();
     let mut overlap_witness = false;
@@ -224,9 +228,9 @@ fn classify(protected: &[Protected<'_>], writers: Option<&[Proof<'_>]>,
         }
     }
     let relation = if overlap_witness { Relation::Overlap }
-        else if complete && comparable { Relation::Disjoint }
+        else if coverage_complete && comparable { Relation::Disjoint }
         else { Relation::Unknown };
-    Report { complete, overlap_witness, relation, counts: b.used }
+    Report { coverage_complete, overlap_witness, relation, counts: b.used }
 }
 
 #[cfg(test)]
@@ -256,15 +260,15 @@ mod tests {
         let hv=[view(512,48,B,512)]; let hf=[frag(512,48,B,512)];
         let gv=[view(8,48,A,8)]; let gf=[frag(8,48,A,8)];
         let wv=[view(0,len,backing,start)]; let wf=[frag(0,len,backing,start)];
-        classify(&[Protected {host:one(1,0,Role::HostSource,&hv,&hf),guest:one(1,0,Role::GuestDestination,&gv,&gf)}],
+        classify_external_writers(&[Protected {host:one(1,0,Role::HostSource,&hv,&hf),guest:one(1,0,Role::GuestDestination,&gv,&gf)}],
             Some(&[one(9,0,Role::Writer,&wv,&wf)]),&LIVE,cap)
     }
     #[test]
     fn padding_boundary_one_byte_and_domain() {
         let gap=with_writer(56,16,A,CAP);
-        assert!(gap.complete); assert_eq!(gap.relation,Relation::Disjoint);
+        assert!(gap.coverage_complete); assert_eq!(gap.relation,Relation::Disjoint);
         let hit=with_writer(55,2,A,CAP);
-        assert!(hit.complete && hit.overlap_witness); assert_eq!(hit.relation,Relation::Overlap);
+        assert!(hit.coverage_complete && hit.overlap_witness); assert_eq!(hit.relation,Relation::Overlap);
         assert_eq!(with_writer(8,1,OTHER,CAP).relation,Relation::Unknown);
         assert_eq!(with_writer(8,1,B,CAP).relation,Relation::Disjoint);
     }
@@ -278,14 +282,14 @@ mod tests {
         let ids=[77]; let table=[Page{id:77,backing:A,index:2}];
         let wf=[frag(15,2,A,2*PAGE+15)];
         let writer=proof(9,0,Role::Writer,15,2,Map::Pages{ids:&ids,table:&table},&wf);
-        let r=classify(&p,Some(&[writer]),&LIVE,CAP);
-        assert!(r.complete && r.overlap_witness);
+        let r=classify_external_writers(&p,Some(&[writer]),&LIVE,CAP);
+        assert!(r.coverage_complete && r.overlap_witness);
         let wf2=[frag(16,2,A,2*PAGE+16)];
         let adjacent=proof(9,0,Role::Writer,16,2,Map::Pages{ids:&ids,table:&table},&wf2);
-        assert_eq!(classify(&p,Some(&[adjacent]),&LIVE,CAP).relation,Relation::Disjoint);
+        assert_eq!(classify_external_writers(&p,Some(&[adjacent]),&LIVE,CAP).relation,Relation::Disjoint);
         let missing=proof(9,0,Role::Writer,15,2,Map::Pages{ids:&ids,table:&[]},&wf);
-        assert_eq!(classify(&p,Some(&[missing]),&LIVE,CAP).relation,Relation::Unknown);
-        assert!(classify(&p,Some(&[]),&LIVE,CAP).complete); // ordinary views still resolve
+        assert_eq!(classify_external_writers(&p,Some(&[missing]),&LIVE,CAP).relation,Relation::Unknown);
+        assert!(classify_external_writers(&p,Some(&[]),&LIVE,CAP).coverage_complete); // ordinary views still resolve
     }
     #[test]
     fn repeated_physical_alias_and_gap_duplicate_receipt() {
@@ -297,14 +301,14 @@ mod tests {
         let h=one(1,0,Role::HostSource,&hv,&hf);
         let g=proof(1,0,Role::GuestDestination,8,48,Map::Views(&gv),&gf);
         let w=one(9,0,Role::Writer,&wv,&wf);
-        let r=classify(&[Protected{host:h,guest:g}],Some(&[w]),&LIVE,CAP);
-        assert!(r.complete && r.overlap_witness); assert_eq!(r.counts.fragments,4);
+        let r=classify_external_writers(&[Protected{host:h,guest:g}],Some(&[w]),&LIVE,CAP);
+        assert!(r.coverage_complete && r.overlap_witness); assert_eq!(r.counts.fragments,4);
         let malformed=Proof{receipt:Receipt{fragments:&bad,..g.receipt},..g};
-        let r=classify(&[Protected{host:h,guest:malformed}],Some(&[w]),&LIVE,CAP);
-        assert!(!r.complete); assert_eq!(r.relation,Relation::Unknown);
+        let r=classify_external_writers(&[Protected{host:h,guest:malformed}],Some(&[w]),&LIVE,CAP);
+        assert!(!r.coverage_complete); assert_eq!(r.relation,Relation::Unknown);
         let hole=[gv[0],view(33,23,A,101)];
         let hole_proof=Proof{expected:Expected{map:Map::Views(&hole),..g.expected},..g};
-        assert_eq!(classify(&[Protected{host:h,guest:hole_proof}],Some(&[w]),&LIVE,CAP).relation,Relation::Unknown);
+        assert_eq!(classify_external_writers(&[Protected{host:h,guest:hole_proof}],Some(&[w]),&LIVE,CAP).relation,Relation::Unknown);
     }
     #[test]
     fn endpoint_occurrence_extent_and_stale_authority() {
@@ -318,14 +322,14 @@ mod tests {
             Proof{receipt:Receipt{resource:Resource{generation:2,..g.receipt.resource},..g.receipt},..g},
             Proof{expected:Expected{resource:Resource{extent:55,..g.expected.resource},..g.expected},..g},
         ] {
-            let r=classify(&[Protected{host:h,guest:bad}],Some(&[]),&LIVE,CAP);
-            assert!(!r.complete); assert_eq!(r.relation,Relation::Unknown);
+            let r=classify_external_writers(&[Protected{host:h,guest:bad}],Some(&[]),&LIVE,CAP);
+            assert!(!r.coverage_complete); assert_eq!(r.relation,Relation::Unknown);
         }
         let stale=[Backing{generation:3,..A},B,OTHER];
-        assert_eq!(classify(&[Protected{host:h,guest:g}],Some(&[]),&stale,CAP).relation,Relation::Unknown);
+        assert_eq!(classify_external_writers(&[Protected{host:h,guest:g}],Some(&[]),&stale,CAP).relation,Relation::Unknown);
         let duplicate=[A,A,B];
-        assert_eq!(classify(&[Protected{host:h,guest:g}],Some(&[]),&duplicate,CAP).relation,Relation::Unknown);
-        assert_eq!(classify(&[Protected{host:h,guest:g}],None,&LIVE,CAP).relation,Relation::Unknown);
+        assert_eq!(classify_external_writers(&[Protected{host:h,guest:g}],Some(&[]),&duplicate,CAP).relation,Relation::Unknown);
+        assert_eq!(classify_external_writers(&[Protected{host:h,guest:g}],None,&LIVE,CAP).relation,Relation::Unknown);
     }
     #[test]
     fn repeat_obligations_and_cumulative_budgets() {
@@ -335,15 +339,15 @@ mod tests {
         let rows=[Protected{host:one(1,0,Role::HostSource,&hv,&hf),guest:one(1,0,Role::GuestDestination,&gv,&gf)},
             Protected{host:one(2,0,Role::HostSource,&hv,&hf),guest:one(2,0,Role::GuestDestination,&gv,&gf)}];
         let w=[one(9,0,Role::Writer,&wv,&wf)];
-        let exact=classify(&rows,Some(&w),&LIVE,Limits{rows:5,visits:25,fragments:5,pairs:4});
-        assert!(exact.complete); assert_eq!(exact.relation,Relation::Disjoint);
+        let exact=classify_external_writers(&rows,Some(&w),&LIVE,Limits{rows:5,visits:25,fragments:5,pairs:4});
+        assert!(exact.coverage_complete); assert_eq!(exact.relation,Relation::Disjoint);
         assert_eq!(exact.counts,Counts{rows:5,visits:25,fragments:5,pairs:4});
         for cap in [Limits{rows:4,..CAP},Limits{visits:24,..CAP},Limits{fragments:4,..CAP},Limits{pairs:3,..CAP}] {
-            assert_eq!(classify(&rows,Some(&w),&LIVE,cap).relation,Relation::Unknown);
+            assert_eq!(classify_external_writers(&rows,Some(&w),&LIVE,cap).relation,Relation::Unknown);
         }
         let dup=[Protected{host:rows[0].host,guest:rows[0].guest},
             Protected{host:rows[0].host,guest:rows[0].guest}];
-        assert_eq!(classify(&dup,Some(&w),&LIVE,CAP).relation,Relation::Unknown);
+        assert_eq!(classify_external_writers(&dup,Some(&w),&LIVE,CAP).relation,Relation::Unknown);
     }
     #[test]
     fn repeated_page_ids_preserve_logical_order_and_checked_overflow() {
@@ -363,14 +367,67 @@ mod tests {
         assert_eq!(end(u64::MAX,1),None);
     }
     #[test]
+    fn full_page_extent_required() {
+        let ids=[5];
+        let cases=[
+            (Backing{extent:PAGE,..A},0,true),
+            (Backing{extent:PAGE-1,..A},0,false),
+            (Backing{extent:u64::MAX,..A},u64::MAX/PAGE,false),
+        ];
+        for (backing,index,valid) in cases {
+            let table=[Page{id:5,backing,index}];
+            let fragments=[frag(0,1,backing,index*PAGE)];
+            let p=proof(9,0,Role::Writer,0,1,Map::Pages{ids:&ids,table:&table},&fragments);
+            let mut budget=Budget{cap:CAP,used:Counts::default()};
+            assert_eq!(certify(p,&[backing],&mut budget).is_some(),valid);
+        }
+    }
+    #[test]
+    fn external_scope_and_comparison_unknown() {
+        let hv=[view(0,48,A,100)]; let hf=[frag(0,48,A,100)];
+        let gv=[view(0,48,A,124)]; let gf=[frag(0,48,A,124)];
+        let protected=[Protected{host:one(1,0,Role::HostSource,&hv,&hf),
+            guest:one(1,0,Role::GuestDestination,&gv,&gf)}];
+        let r=classify_external_writers(&protected,Some(&[]),&LIVE,CAP);
+        assert!(r.coverage_complete && !r.overlap_witness);
+        assert_eq!(r.relation,Relation::Disjoint); assert_eq!(r.counts.pairs,0);
+        let r=with_writer(8,1,OTHER,CAP);
+        assert!(r.coverage_complete); assert_eq!(r.relation,Relation::Unknown);
+        let r=with_writer(56,1,A,Limits{pairs:1,..CAP});
+        assert!(r.coverage_complete); assert_eq!(r.relation,Relation::Unknown);
+        assert_eq!(r.counts.pairs,0);
+    }
+    #[test]
+    fn cross_page_external_writer_exact_budget() {
+        let hv=[view(512,16,B,512)]; let hf=[frag(512,16,B,512)];
+        let gv=[view(0,16,A,2*PAGE+7)]; let gf=[frag(0,16,A,2*PAGE+7)];
+        let protected=[Protected{host:one(1,0,Role::HostSource,&hv,&hf),
+            guest:one(1,0,Role::GuestDestination,&gv,&gf)}];
+        let ids=[77,88];
+        let table=[Page{id:77,backing:A,index:7},Page{id:88,backing:A,index:2}];
+        let fragments=[frag(PAGE-8,8,A,8*PAGE-8),frag(PAGE,8,A,2*PAGE)];
+        let w=proof(9,0,Role::Writer,PAGE-8,16,Map::Pages{ids:&ids,table:&table},&fragments);
+        let cap=Limits{rows:3,visits:22,fragments:4,pairs:4};
+        let r=classify_external_writers(&protected,Some(&[w]),&LIVE,cap);
+        assert!(r.coverage_complete && r.overlap_witness);
+        assert_eq!(r.counts,Counts{rows:3,visits:22,fragments:4,pairs:4});
+        for cap in [Limits{visits:21,..cap},Limits{fragments:3,..cap},Limits{pairs:3,..cap}] {
+            assert_eq!(classify_external_writers(&protected,Some(&[w]),&LIVE,cap).relation,Relation::Unknown);
+        }
+        let bad=Proof{receipt:Receipt{fragments:&fragments[..1],..w.receipt},..w};
+        let r=classify_external_writers(&protected,Some(&[bad]),&LIVE,cap);
+        assert!(!r.coverage_complete && !r.overlap_witness);
+        assert_eq!(r.relation,Relation::Unknown); assert_eq!(r.counts.pairs,0);
+    }
+    #[test]
     fn witnessed_overlap_does_not_complete_incomplete_coverage() {
         let hv=[view(512,48,B,512)]; let hf=[frag(512,48,B,512)];
         let gv=[view(8,48,A,8)]; let gf=[frag(8,48,A,8)];
         let wv=[view(0,2,A,55)]; let wf=[frag(0,2,A,55)];
         let mut h=one(1,0,Role::HostSource,&hv,&hf);
         h.receipt.fragments=&[];
-        let r=classify(&[Protected{host:h,guest:one(1,0,Role::GuestDestination,&gv,&gf)}],
+        let r=classify_external_writers(&[Protected{host:h,guest:one(1,0,Role::GuestDestination,&gv,&gf)}],
             Some(&[one(9,0,Role::Writer,&wv,&wf)]),&LIVE,CAP);
-        assert!(!r.complete && r.overlap_witness); assert_eq!(r.relation,Relation::Overlap);
+        assert!(!r.coverage_complete && r.overlap_witness); assert_eq!(r.relation,Relation::Overlap);
     }
 }
