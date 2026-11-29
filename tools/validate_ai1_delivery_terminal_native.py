@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Proposed isolated B build gate. No workflow registration or production caller."""
+"""Isolated B build gate; no production caller or title execution."""
 import argparse
 import hashlib
 import json
@@ -22,6 +22,7 @@ CORE = "tools/prepare_ai6_delivery_terminal_preview.py"
 NATIVE = "tools/prepare_ai6_delivery_terminal_native.py"
 PARENT = "tools/run_delivery_terminal.py"
 SELF = "tools/validate_ai1_delivery_terminal_native.py"
+WORKFLOW = ".github/workflows/ai1-delivery-terminal-native.yml"
 BUILDER = "tools/build_runtime.py"
 LIB = "crates/victory-gpu/src/lib.rs"
 MODULE = "crates/victory-gpu/src/delivery_terminal.rs"
@@ -70,7 +71,9 @@ def run(args, cwd, timeout, capture=False, strict_stderr=False):
             print(f"command failed stdout={p.stdout!r} stderr={p.stderr!r}", flush=True)
         raise subprocess.CalledProcessError(p.returncode, args)
     if strict_stderr:
-        need(capture and p.stderr == b"", f"unexpected parent stderr: {p.stderr!r}")
+        if not capture or p.stderr != b"":
+            print(f"parent_rejected_stdout={p.stdout!r} parent_rejected_stderr={p.stderr!r}", flush=True)
+            raise ValueError("unexpected parent stderr or missing capture")
     return p.stdout if capture else None
 
 
@@ -82,7 +85,7 @@ def verify_checkout(expected):
     need(re.fullmatch(r"[0-9a-f]{40}", expected), "expected head required")
     need(git(ROOT, "rev-parse", "HEAD").decode().strip() == expected, "wrong candidate head")
     need(git(ROOT, "merge-base", BASE, expected).decode().strip() == BASE, "wrong integration ancestry")
-    expected_paths = set(PINS) - {BUILDER} | {SELF}
+    expected_paths = set(PINS) - {BUILDER} | {SELF, WORKFLOW}
     raw = git(ROOT, "diff", "--name-status", "--no-renames", BASE, expected)
     rows = raw.decode("utf-8").splitlines()
     need(set(rows) == {"A\t" + p for p in expected_paths} and
