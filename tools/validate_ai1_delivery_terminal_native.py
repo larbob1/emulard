@@ -171,7 +171,8 @@ def preparer_receipts(cmd, phase, warning_check=None):
               f"stdout={bounded(p.stdout)} stderr={bounded(p.stderr)}", flush=True)
         raise subprocess.CalledProcessError(p.returncode, cmd)
     if p.stderr != b"":
-        print(f"preparer_stderr_rejected phase={phase} stdout={bounded(p.stdout)} "
+        disposition = "rejected" if warning_check is None else "review_pending"
+        print(f"preparer_stderr_{disposition} phase={phase} stdout={bounded(p.stdout)} "
               f"stderr={bounded(p.stderr)}", flush=True)
         if warning_check is None:
             raise ValueError("unexpected successful preparer stderr: " + phase)
