@@ -1,0 +1,82 @@
+name: AI1 backing adapter Linux preparation
+# Proposal only: activate once, using the exact reviewed workflow head label.
+on:
+  pull_request:
+    types: [labeled]
+    branches: [dev/performance-phase6]
+permissions:
+  contents: read
+jobs:
+  preparation:
+    if: >-
+      github.repository == 'larbob1/emulard' &&
+      github.event.pull_request.number == 166 &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'dev/performance-phase6-ai1-backing-preparation-receipts-20261129' &&
+      github.event.label.name == format('bp-ok-{0}', github.event.pull_request.head.sha)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+      EVENT_BASE: ${{ github.event.pull_request.base.sha }}
+      BASE_PIN: 08472987ffee011796d48d7c90114439a6a68908
+      FIXTURE_PIN: cde6fce594d5487b9fa5417505785c84f3adc6d4
+      RUNNER_PARENT: 225b5e4c036a7e46e7dc8e90969a4713d78155de
+      RUNNER_BLOB: 1afce0897c395177763ad6df3ce4e39689d49937
+      VERIFIER_BLOB: ca312433cc4519ad24a7b5ea12653f8e5b944d18
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: candidate
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 08472987ffee011796d48d7c90114439a6a68908
+          path: base
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: cde6fce594d5487b9fa5417505785c84f3adc6d4
+          path: fixtures
+          persist-credentials: false
+      - name: Verify exact reviewed registration and checkouts
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/candidate"
+          [[ "$EXPECTED_HEAD" =~ ^[0-9a-f]{40}$ ]]
+          test "$EVENT_BASE" = "$BASE_PIN"
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          test "$(git rev-parse refs/remotes/origin/dev/performance-phase6)" = "$BASE_PIN"
+          test "$(git rev-list --parents -n 1 HEAD)" = "$EXPECTED_HEAD $RUNNER_PARENT"
+          test "$(git merge-base "$BASE_PIN" HEAD)" = "$BASE_PIN"
+          test "$(git diff --name-status "$RUNNER_PARENT" HEAD)" = "$(printf 'A\t.github/workflows/ai1-backing-preparation-linux.yml')"
+          test "$(git diff --name-status "$BASE_PIN" HEAD)" = "$(printf 'A\t.github/workflows/ai1-backing-preparation-linux.yml\nA\ttools/prepare_backing_adapter_receipts.py\nA\ttools/verify_backing_adapter_preimages.py')"
+          test "$(git hash-object --no-filters tools/prepare_backing_adapter_receipts.py)" = "$RUNNER_BLOB"
+          test "$(git hash-object --no-filters tools/verify_backing_adapter_preimages.py)" = "$VERIFIER_BLOB"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          test "$(git -C ../base rev-parse HEAD)" = "$BASE_PIN"
+          test "$(git -C ../fixtures rev-parse HEAD)" = "$FIXTURE_PIN"
+          printf 'head=%s\nbase=%s\nfixture=%s\nrunner_parent=%s\nrunner_blob=%s\nverifier_blob=%s\n' "$EXPECTED_HEAD" "$BASE_PIN" "$FIXTURE_PIN" "$RUNNER_PARENT" "$RUNNER_BLOB" "$VERIFIER_BLOB"
+      - name: Prepare two independent Linux source trees and capture receipts
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/candidate"
+          scratch="$(mktemp -d "$RUNNER_TEMP/backing-preparation.XXXXXXXX")"
+          export HOME="$scratch/home"
+          mkdir "$HOME"
+          python3 --version
+          git --version
+          timeout --kill-after=30s 30m python3 -I tools/prepare_backing_adapter_receipts.py \
+            "$GITHUB_WORKSPACE/base" "$GITHUB_WORKSPACE/fixtures" \
+            "$GITHUB_WORKSPACE/candidate/tools/verify_backing_adapter_preimages.py" \
+            "$scratch/prepared" | tee "$scratch/receipt.txt"
+          test "$(grep -Fxc 'Patched source prepared; compilation not attempted.' "$scratch/receipt.txt")" = 2
+          test "$(grep -Fxc 'PREIMAGE_BYTES_MATCH_ONLY; actual builder provenance and adapter review remain separate' "$scratch/receipt.txt")" = 1
+          test "$(grep -Fxc 'MATCHED_LINUX_PREPARATION_ONLY; no adapter, native build or gameplay proof' "$scratch/receipt.txt")" = 1
+          test "$(tail -n 1 "$scratch/receipt.txt")" = 'MATCHED_LINUX_PREPARATION_ONLY; no adapter, native build or gameplay proof'
+          sha256sum "$scratch/receipt.txt" | cut -d ' ' -f 1 | sed 's/^/receipt_sha256=/'
+          echo 'Preparation receipt captured; independent per-file review pending.'
