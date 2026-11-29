@@ -23,7 +23,7 @@ jobs:
       BASE_PIN: 08472987ffee011796d48d7c90114439a6a68908
       HELPER_PIN: 5c961054125590ab0ece0484154602a235f0f81c
       PREVIEW_PIN: 773f539df1275e7dc29a6f3000d35060c6a60e8b
-      RUNNER_BLOB: a74d849101041534fde5107ac9594d8b9d8e8e90
+      RUNNER_BLOB: b609b66080e156442d09e11ed641185b34f3615c
       TOOLCHAIN: 1.98.1-x86_64-pc-windows-msvc
       TARGET: x86_64-pc-windows-msvc
     steps:
@@ -111,7 +111,7 @@ jobs:
         working-directory: candidate
         shell: pwsh
         run: |
-          python -B -c "import sys; from pathlib import Path; assert sys.version_info[:2] == (3,12); files=['tools/validate_ai1_r2_matched_native.py','../helper/tools/validate_ai1_production_only.py','../preview/tools/preview_ai1_port_contract.py']; [compile(Path(p).read_bytes(),p,'exec') for p in files]"
+          python -I -B -c "import sys; from pathlib import Path; assert sys.flags.isolated and not sys.flags.optimize and sys.version_info[:2] == (3,12); files=['tools/validate_ai1_r2_matched_native.py','../helper/tools/validate_ai1_production_only.py','../preview/tools/preview_ai1_port_contract.py']; [compile(Path(p).read_bytes(),p,'exec') for p in files]"
           if ($LASTEXITCODE -ne 0) { throw 'Python syntax check failed' }
       - name: Execute isolated matched native rehearsal
         working-directory: candidate
@@ -119,7 +119,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $false
-          python -B tools/validate_ai1_r2_matched_native.py --expected-head $env:EXPECTED_HEAD --helper (Join-Path $env:GITHUB_WORKSPACE 'helper') --preview (Join-Path $env:GITHUB_WORKSPACE 'preview') --workspace $env:R2_WORK 2>&1 |
+          python -I -B tools/validate_ai1_r2_matched_native.py --expected-head $env:EXPECTED_HEAD --helper (Join-Path $env:GITHUB_WORKSPACE 'helper') --preview (Join-Path $env:GITHUB_WORKSPACE 'preview') --workspace $env:R2_WORK 2>&1 |
             Tee-Object -FilePath $env:R2_LOG
           $exitCode = $LASTEXITCODE
           if ($exitCode -ne 0) { throw "matched native rehearsal failed: $exitCode" }
@@ -129,7 +129,9 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           @'
-          import hashlib, json, os, re, stat
+          import hashlib, json, os, re, stat, sys
+          if not sys.flags.isolated or sys.flags.optimize:
+              raise RuntimeError('manifest verifier must run isolated without optimization')
           from pathlib import Path
           root = Path(os.environ["R2_WORK"]) / "retained"
           def ordinary(path, directory):
@@ -156,7 +158,65 @@ jobs:
           assert data["head"] == os.environ["EXPECTED_HEAD"]
           assert data["base"] == os.environ["BASE_PIN"]
           assert data["upstream"] == "51700c6d43a3507fa65e50fe4bb64074ce706cd4"
-          assert data["scope"] == "scratch-not-gameplay-freeze"
+          assert data["scope"] == "scratch-not-gameplay-freeze" and data["schema"] == 1
+          assert data["rollback"] == "separate-unverified"
+          assert all(data[k] == "not observed" for k in ("effective_gameplay","configured_workers","started_workers"))
+          keys = {
+              "VICTORY_GPU_TIMING",
+              "VICTORY_LATE_WAIT",
+              "VICTORY_RELAY",
+              "VICTORY_CARD_BUFFERS",
+              "VICTORY_WIDE_BACK",
+              "VICTORY_STAGING_POOL",
+              "VICTORY_PIPELINE_WORKERS",
+              "VICTORY_PIPELINE_GRAPHICS_BURST",
+              "VICTORY_DISK_WORKERS",
+              "VICTORY_MAP_SKIP_SAME",
+              "VICTORY_MAP_DIFF",
+              "VICTORY_MAP_RUNS",
+              "VICTORY_MAP_DIFF_RUNS",
+              "VICTORY_MAP_ALIAS_DIRECT",
+              "VICTORY_BACK_AVX2",
+              "VICTORY_BACK_SPARSE_MERGE",
+              "VICTORY_TEXTURE_VIEW_ESTIMATE",
+              "VICTORY_TEXTURE_BACK",
+              "VICTORY_KEEP_SNAPSHOTS",
+              "VICTORY_LATE_WAIT_WRITES",
+              "VICTORY_LATE_WAIT_LISTS",
+              "VICTORY_CARD_FETCH_INFLIGHT",
+              "VICTORY_QUEUE_WAIT",
+              "VICTORY_SPLIT_WAITS",
+              "VICTORY_CUT_WAITS",
+              "VICTORY_WAIT_FORCE",
+              "VICTORY_WAIT_ASK",
+              "VICTORY_ASYNC_SUBMIT",
+              "VICTORY_JOIN_PARTS",
+              "VICTORY_ASYNC_PRESENT",
+              "VICTORY_JOIN_MOST",
+              "VICTORY_JOIN_LISTS",
+              "VICTORY_XMEM_BACKING_DIR",
+              "VICTORY_BACK_OWN_VIEW",
+              "VICTORY_INPLACE",
+              "VICTORY_DIRECT_WRITES",
+              "VICTORY_PAGE_WRITES",
+              "VICTORY_BACK_REHASH",
+              "VICTORY_SNAPSHOT_CAP",
+              "VICTORY_DISK_CORES",
+              "VICTORY_DSTORAGE_RETRIES",
+              "VICTORY_WALLS_TRACE",
+              "VICTORY_REFRESH_ONCE",
+              "VICTORY_CARD_BUFFERS_MIN_MB",
+              "VICTORY_CARD_BUFFERS_MIN_KB",
+              "VICTORY_CARD_BUFFERS_MB",
+              "VICTORY_CARD_ROOM_FOR_BUFFERS",
+              "VICTORY_CARD_WINDOWS_MB",
+              "VICTORY_WINDOW_UPLOAD",
+              "VICTORY_CARD_REHASH_RUNS",
+              "VICTORY_CARD_FETCH_INFLIGHT_MB",
+              "VICTORY_KEEP_SNAPSHOTS_MB",
+              "VICTORY_CARD_HASH_LEN",
+          }
+          assert set(data["requested"]) == keys and all(v is None for v in data["requested"].values())
           assert data["target"] == os.environ["TARGET"] and data["toolchain"] == os.environ["TOOLCHAIN"]
           assert [(r["arm"],r["profile"]) for r in data["artifacts"]] == pairs
           assert set(data["sources"]) == {"000","111"}
@@ -167,6 +227,10 @@ jobs:
               assert row["path"] == f"{arm}/{profile}/victory.exe"
               assert row["source_digest"] == data["sources"][arm]
               assert row["features"] == (["diagnostics"] if profile == "diag" else [])
+              actual_profile = row["cargo_profile"]
+              assert set(actual_profile) == {"opt_level","debuginfo","debug_assertions","overflow_checks","test"}
+              assert actual_profile["opt_level"] == "3" and actual_profile["debuginfo"] == "line-tables-only"
+              assert all(actual_profile[k] is False for k in ("debug_assertions","overflow_checks","test"))
               p = root / row["path"]
               assert p.stat().st_size == row["size"] > 0 and digest(p) == row["sha256"]
           log = Path(os.environ["R2_LOG"]).read_text(encoding="utf-8-sig").splitlines()
@@ -177,7 +241,7 @@ jobs:
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
               f.write(f"sha256={sha}\n")
           print(f"verified_retained_manifest sha256={sha} binaries=4")
-          '@ | python -B -
+          '@ | python -I -B -
           if ($LASTEXITCODE -ne 0) { throw 'manifest verification failed' }
       - name: Upload only four retained binaries and manifest
         id: upload
