@@ -1,0 +1,92 @@
+name: AI1 exact typed transport PowerShell parser
+on:
+  pull_request:
+    types: [opened, synchronize]
+    branches: [dev/performance-phase6]
+permissions:
+  contents: read
+jobs:
+  syntax-only:
+    if: >-
+      github.repository == 'larbob1/emulard' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'dev/performance-phase6-ai1-typed-pwsh-parser-20261129' &&
+      github.event.pull_request.base.sha == '08472987ffee011796d48d7c90114439a6a68908'
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: b92a90e322dfb78115fc1c98f2d545e220681d38
+          path: target
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Extract exactly two PowerShell blocks from pinned Git blob
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          @'
+          import hashlib, os, subprocess
+          from pathlib import Path
+          root = Path(os.environ["GITHUB_WORKSPACE"]) / "target"
+          head = "b92a90e322dfb78115fc1c98f2d545e220681d38"
+          blob = "72296b60a5ce0c55ccbac53c43c8c59f10ffb1b6"
+          path = ".github/workflows/ai1-typed-backing-transport.yml"
+          def git(*args):
+              return subprocess.check_output(["git", "-C", str(root), *args])
+          assert git("rev-parse", "HEAD").decode("ascii").strip() == head
+          assert git("rev-parse", "HEAD:" + path).decode("ascii").strip() == blob
+          data = git("cat-file", "blob", blob)
+          assert hashlib.sha1(b"blob " + str(len(data)).encode("ascii") + b"\0" + data).hexdigest() == blob
+          lines = data.decode("utf-8").splitlines(keepends=True)
+          assert len(data) == 16572 and b"\r" not in data and data.endswith(b"\n")
+          starts = [i for i, line in enumerate(lines) if line == "        shell: pwsh\n"]
+          assert len(starts) == 2
+          scratch = Path(os.environ["RUNNER_TEMP"]) / "ai1-typed-parser"
+          scratch.mkdir(exist_ok=False)
+          for n, i in enumerate(starts, 1):
+              assert lines[i+1] == "        run: |\n"
+              j = i+2
+              block = []
+              while j < len(lines) and lines[j].startswith("          "):
+                  block.append(lines[j][10:])
+                  j += 1
+              assert block and block[0] == "$ErrorActionPreference = 'Stop'\n"
+              assert sum(line == "@'\n" for line in block) == 1
+              assert sum(line == "'@ | python -I -B -\n" for line in block) == 1
+              raw = "".join(block).encode("utf-8")
+              with (scratch / f"block-{n}.ps1").open("xb") as stream:
+                  stream.write(raw)
+              print(f"parser_input={n} lines={len(block)} bytes={len(raw)} sha256={hashlib.sha256(raw).hexdigest()}")
+          print(f"target_head={head} target_blob={blob} bytes={len(data)} sha256={hashlib.sha256(data).hexdigest()}")
+          '@ | python -I -B -
+          if ($LASTEXITCODE -ne 0) { throw 'raw source extraction failed' }
+      - name: Parse scripts without executing them
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Write-Output ("parser_version=" + $PSVersionTable.PSVersion.ToString())
+          $tokens = $null
+          $errors = $null
+          $null = [System.Management.Automation.Language.Parser]::ParseInput('if (', [ref]$tokens, [ref]$errors)
+          if (@($errors).Count -lt 1) { throw 'negative syntax control unexpectedly accepted' }
+          Write-Output 'negative_parser_control=PASS'
+          $scratch = Join-Path $env:RUNNER_TEMP 'ai1-typed-parser'
+          foreach ($n in 1,2) {
+            $path = Join-Path $scratch ("block-" + $n + ".ps1")
+            $raw = [System.IO.File]::ReadAllBytes($path)
+            $script = [System.Text.UTF8Encoding]::new($false, $true).GetString($raw)
+            $sha = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+            $tokens = $null
+            $errors = $null
+            $ast = [System.Management.Automation.Language.Parser]::ParseInput($script, [ref]$tokens, [ref]$errors)
+            if ($null -eq $ast -or @($errors).Count -ne 0) {
+              $errors | ForEach-Object { Write-Output $_.Message }
+              throw "syntax parse failed for block $n"
+            }
+            if (@($tokens).Count -lt 2) { throw 'empty token receipt' }
+            Write-Output ("parser_pass=" + $n + " bytes=" + $raw.Length + " sha256=" + $sha + " tokens=" + @($tokens).Count + " errors=0")
+          }
+          Write-Output 'TYPED_POWERSHELL_SYNTAX_ONLY; no script execution, transport, compiler or gameplay proof'
