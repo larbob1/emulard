@@ -34,7 +34,7 @@ pub struct Retired<T: ?Sized> {
 
 impl<T: ?Sized> Retired<T> {
     fn empty() -> Self { Self { one: None, all: BTreeMap::new() } }
-    pub fn len(&self) -> usize { usize::from(self.one.is_some()) + self.all.len() }
+    pub fn len(&self) -> usize { (if self.one.is_some() { 1 } else { 0 }) + self.all.len() }
     pub fn is_empty(&self) -> bool { self.len() == 0 }
 }
 
@@ -141,6 +141,12 @@ impl<T: ?Sized> Mirror<T> {
     pub fn resolve(&self, address: usize, len: usize) -> Option<Plan<T>> {
         if self.state != State::Complete || len == 0 { return None; }
         let end = address.checked_add(len)?;
+        let budget = self.budget.as_ref()?;
+        budget.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            if n < self.limits.plans { n.checked_add(1) } else { None }
+        }).ok()?;
+        let reservation = Reservation(Arc::clone(budget));
+        // Reserve before allocating work metadata, bounding concurrent builders too.
         let mut at = address;
         let mut visits = 0usize;
         // First collect borrowed metadata only; no owner clones on refusal.
@@ -174,11 +180,6 @@ impl<T: ?Sized> Mirror<T> {
                     && *off < *other + *m && *other < *off + *n
             })
         });
-        let budget = self.budget.as_ref()?;
-        budget.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-            if n < self.limits.plans { n.checked_add(1) } else { None }
-        }).ok()?;
-        let reservation = Reservation(Arc::clone(budget));
         let spans = parts.into_iter().map(|(s, offset, len)| Span {
             owner: Arc::clone(&s.owner), extent: s.extent, offset, len,
         }).collect();
@@ -328,7 +329,7 @@ mod tests {
         let mut n = Mirror::new(true, Limits { spans: 1, plans: 1, ..limits() });
         map(&mut n, 0, 4, &a, 0);
         map(&mut n, 4, 4, &b, 0);
-        assert!(n.resolve(0, 8).is_none());
+        assert!(n.resolve(0, 8).is_none()); // releases builder reservation on refusal
         let p = n.resolve(0, 4).unwrap();
         assert!(n.resolve(4, 4).is_none());
         drop(p);
