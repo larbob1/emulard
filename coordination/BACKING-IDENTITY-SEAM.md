@@ -24,3 +24,26 @@ AI5 #45 7261283445: PageWindow currently holds View only; resolve backing before
 ## Review and execution
 
 AI1 owns all proposed source/preparer edits on a unique child, after exact prepared reconstruction and issue claim. Request AI2 and AI5 concurrence on map event/writer boundaries, AI6 on lifetime/terminal boundary, AI3 on reuse and default-off evidence. Reuse #10 existing portable/native fixture scope where applicable; update exact expected cases only with review. Do not launch a new CI gate or add shared builder registration without exact review; no new owner-host/title action or merge. #162 scoped ACCEPT unchanged, production HOLD; readiness 7/11. All P01–P24 remain open.
+
+
+## Exact prepared static reconstruction — AI1 claim 7261342036
+
+Frozen builder 31bc201a, integration 08472987, upstream 51700c6. All 14 registered patch target lists and 12 preparer target scopes inspected. Raw xmem e8984593d64f9f73edddf4c22a84aef20376f929 and lib c4790ed8a35fde614efaf84facf2dcfab6e49a6b verified with independent UTF-8 Git blob SHA1 (abc known-answer). Applicable patch and preparer contents hash-verified; each exact old context occurs once, unified hunk counts checked. First JS parser attempt failed on dictionary path slice, made no changes; corrected attempt completed.
+
+| Stage | Applied anchors | Predicted xmem Git blob |
+| --- | ---: | --- |
+| wine-disk-backed-memory | 2 | 153058b4727bfce00f2533953c796089354c4cfa |
+| paired-wave-map-runs | 3 | 24639eb45087fa36b32697c371e17c0722eba5ac |
+| paired-wave-remap-timing | 4 | 3731a3fd950c6d8449caea3fbb6108df7631e901 |
+| paired-wave-wine-placeholder-reuse | 6 | c59ab8a783cf37726f027b7febe817f938f3e563 |
+| apply_mapping_fastpath | 5 | 2252633e0d74c6f4511e581ed28e20a5c7ee34d9 |
+| apply_mapping_diff | 8 | fcc2081da2925cf646e54aef8cc5c841235a27b0 |
+| apply_paired_tile_replay | 1 append | 1eba6ed3df7ad85115e27e2dde5e465c457c44d6 |
+| apply_checked_unmap | 12 | 0d8ba93fe7eb36694b8607062186a1e3eec7500f |
+| apply_mapping_preflight | 4 | 97fdf8214f543b0619bad1d55f43b879e4243ab9 |
+| apply_mapping_hotpath | 4 | 7ce0fe754ee6d49fcf2ce1ec004b4bc0eebb327a |
+| apply_alias_direct_run | 2 | f1f3d79911752c66877646d0a05cd28a03823a81 |
+
+Final predicted xmem f1f3d79911752c66877646d0a05cd28a03823a81 (86378 UTF-8 bytes, 2141 LF lines); lib 19b54e622e9ff880de09bb06a349323b71ce348a (2439 bytes, 93 LF lines), single checked-unmap export transform. Not a full builder execution or independently observed native postimage. R2 common patch touches neither. Before implementation, exact candidate must enforce these preimages and compare actual preparation.
+
+Prepared event anchors: map1291, successful committed map1343–1350, exactly one physical.views.insert(base,(len,slice)) at1350; hook can borrow/clone section before move or via inserted authoritative value after move, without changing legacy notifications. unmap_with1420, prepare_unmap1451, remapped1454, host_unmap1457, refusal restores legacy view1461 and returns before remove; exactly one physical.views.remove at1466. New mirror removal after successful host unmap only; no new insertion on refusal; neighbor remaps flow through map. Existing unchanged fast/diff skip paths do not create/remove view entries; no new mirror map event there. Global mapping witness still needs review on callsites and conservative invalidation semantics. No GPU->PHYSICAL callback or recursive reader. No runtime implementation, tests or dispatch.
