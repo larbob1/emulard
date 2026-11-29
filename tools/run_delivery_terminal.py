@@ -4,10 +4,12 @@ import argparse
 import contextlib
 import ctypes
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
 import secrets
+import stat
 import struct
 import subprocess
 import sys
@@ -145,17 +147,74 @@ def clean_env():
 
 def ordinary(path, directory):
     p = path.absolute()
-    require(not p.is_symlink() and not p.is_junction(), "linked path")
     require(p.resolve(strict=True) == p, "noncanonical path")
-    for parent in p.parents:
-        require(not parent.is_symlink() and not parent.is_junction(), "linked ancestor")
-    require(p.is_dir() if directory else p.is_file(), "unexpected path type")
+    for entry in (*reversed(p.parents), p):
+        info = entry.lstat()
+        require(not entry.is_symlink() and not getattr(entry, "is_junction", lambda: False)()
+                and not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT,
+                "linked or reparse path")
+        if entry == p and not directory:
+            require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1,
+                    "nonregular or aliased file")
+        else:
+            require(stat.S_ISDIR(info.st_mode), "nonordinary directory")
     return p
 
 
+def file_id(info):
+    require(info.st_ino != 0, "unavailable file identity")
+    return (info.st_dev, info.st_ino)
+
+
+def path_id(path, directory):
+    return file_id(ordinary(path, directory).lstat())
+
+
 def digest(path):
-    with ordinary(path, False).open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+    p = ordinary(path, False)
+    expected = path_id(p, False)
+    with p.open("rb") as stream:
+        before = os.fstat(stream.fileno())
+        require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1
+                and file_id(before) == expected, "opened executable identity mismatch")
+        result = hashlib.file_digest(stream, "sha256").hexdigest()
+        after = os.fstat(stream.fileno())
+        require(after.st_nlink == 1 and file_id(after) == expected
+                and before.st_size == after.st_size
+                and before.st_mtime_ns == after.st_mtime_ns, "executable changed during hash")
+    require(path_id(p, False) == expected, "executable replaced during hash")
+    return result
+
+
+def parse_identity_receipt(raw):
+    data = json.loads(raw)
+    keys = {"owned", "runtime", "debug_root", "release_root", "debug_exe", "release_exe"}
+    require(type(data) is dict and set(data) == keys, "wrong identity receipt fields")
+    for key, value in data.items():
+        require(type(value) is list and len(value) == 2
+                and all(type(x) is int and x >= 0 for x in value)
+                and value[1] != 0, "invalid identity receipt: " + key)
+    require(len({tuple(v) for v in data.values()}) == len(keys), "aliased identity receipt")
+    return {key: tuple(value) for key, value in data.items()}
+
+
+def verify_bindings(cwd, roots, binaries, identities, expected):
+    owned = cwd.parent
+    paths = {"owned": (owned, True), "runtime": (cwd, True),
+             "debug_root": (roots[0], True), "release_root": (roots[1], True),
+             "debug_exe": (binaries[0], False), "release_exe": (binaries[1], False)}
+    def verify_paths():
+        for key, (path, directory) in paths.items():
+            require(path_id(path, directory) == expected[key], "path identity changed: " + key)
+        require(all(root.parent.samefile(owned) for root in roots), "profile parent changed")
+        require(all(root in binary.parents for root, binary in zip(roots, binaries)),
+                "executable outside profile root")
+        require(not roots[0].samefile(roots[1]) and not binaries[0].samefile(binaries[1]),
+                "aliased profile paths")
+    verify_paths()
+    for binary, expected_hash in zip(binaries, identities):
+        require(digest(binary) == expected_hash, "profile executable hash changed")
+    verify_paths()
 
 
 def launch(binary, args, env, cwd):
@@ -174,14 +233,16 @@ def launch(binary, args, env, cwd):
     return result
 
 
-def checked_launch(binary, args, env, cwd, identity):
+def checked_launch(binary, args, env, cwd, identity, verify):
+    verify()
     require(digest(binary) == identity, "executable changed before launch")
     result = launch(binary, args, env, cwd)
     require(digest(binary) == identity, "executable changed during launch")
+    verify()
     return result
 
 
-def run_profile(binary, profile, identity, cwd):
+def run_profile(binary, profile, identity, cwd, verify):
     env = clean_env()
     sets = {}
     for ignored, (count, pin) in INVENTORIES.items():
@@ -189,20 +250,21 @@ def run_profile(binary, profile, identity, cwd):
         if ignored:
             args.append("--ignored")
         sets[ignored] = parse_inventory(
-            checked_launch(binary, args, env, cwd, identity), count, pin)
+            checked_launch(binary, args, env, cwd, identity, verify), count, pin)
     require(sets[True] <= sets[False], "ignored discovery inconsistent")
     for case in ("prearm", "terminal"):
         args = [PREFIX + case, "--exact", "--ignored", "--test-threads=1",
                 "--format", "pretty", "--color", "never", "--nocapture"]
         if case == "prearm":
-            verify_startup(checked_launch(binary, args, env, cwd, identity), 221)
+            verify_startup(checked_launch(binary, args, env, cwd, identity, verify), 221)
             detail = "exit=0"
         else:
             with receipt() as (name, read):
-                result = checked_launch(binary, args, {**env, ENV: name}, cwd, identity)
+                result = checked_launch(binary, args, {**env, ENV: name}, cwd, identity, verify)
                 words = read()
                 status = verify_terminal(result, words)
                 detail = f"exit={status:#010x} receipt={words}"
+        verify()
         require(digest(binary) == identity, "executable changed before acceptance")
         print(f"case_accepted profile={profile} case={case} sha256={identity} "
               f"discovered=221 ignored=8 {detail}", flush=True)
@@ -284,22 +346,89 @@ def self_check():
         reject(verify_terminal, result(TERMINAL_STATUS, terminal), tuple(words))
     with patch(__name__ + ".digest", side_effect=["expected", "different"]), \
             patch(__name__ + ".launch", return_value=result(0, start, stderr)):
-        reject(checked_launch, None, [], {}, None, "expected")
+        reject(checked_launch, None, [], {}, None, "expected", lambda: None)
     with patch(__name__ + ".digest", return_value="expected"), \
             patch(__name__ + ".launch", side_effect=subprocess.TimeoutExpired("child", 60)):
         try:
-            checked_launch(None, [], {}, None, "expected")
+            checked_launch(None, [], {}, None, "expected", lambda: None)
         except subprocess.TimeoutExpired:
             bad += 1
         else:
             raise AssertionError("timeout control accepted")
     print(f"parser_controls valid={good} rejected={bad}; not native receipts", flush=True)
+    identity_self_check()
+
+
+def identity_self_check():
+    import tempfile
+    from unittest.mock import patch
+
+    with tempfile.TemporaryDirectory(prefix="terminal-identity-control-") as tmp:
+        owned = Path(tmp).resolve(strict=True)
+        cwd = owned / "runtime"
+        roots = [owned / "debug", owned / "release"]
+        for p in [cwd, *roots]:
+            p.mkdir()
+        binaries = [root / "test.exe" for root in roots]
+        for i, binary in enumerate(binaries):
+            binary.write_bytes(bytes([i + 1]))
+        hashes = [digest(binary) for binary in binaries]
+        receipt = {"owned": path_id(owned, True), "runtime": path_id(cwd, True),
+                   "debug_root": path_id(roots[0], True), "release_root": path_id(roots[1], True),
+                   "debug_exe": path_id(binaries[0], False), "release_exe": path_id(binaries[1], False)}
+        expected = parse_identity_receipt(json.dumps(receipt))
+        def verify():
+            verify_bindings(cwd, roots, binaries, hashes, expected)
+        def reject(fn):
+            try:
+                fn()
+            except (ValueError, OSError):
+                return
+            raise AssertionError("negative identity control accepted")
+        verify()
+        reject(lambda: parse_identity_receipt(json.dumps({**receipt, "runtime": receipt["owned"]})))
+        reject(lambda: parse_identity_receipt(json.dumps({**receipt, "debug_exe": [False, 1]})))
+        alias = owned / "third-link"
+        os.link(binaries[0], alias)
+        try:
+            reject(verify)
+        finally:
+            alias.unlink()
+        original = binaries[0].read_bytes()
+        binaries[0].write_bytes(b"changed")
+        reject(verify)
+        binaries[0].write_bytes(original)
+        verify()
+        old = roots[1] / "original.exe"
+        binaries[1].rename(old)
+        binaries[1].write_bytes(old.read_bytes())
+        reject(verify)
+        binaries[1].unlink()
+        old.rename(binaries[1])
+        verify()
+        moved = owned / "runtime-old"
+        cwd.rename(moved)
+        cwd.mkdir()
+        reject(verify)
+        cwd.rmdir()
+        moved.rename(cwd)
+        verify()
+        calls = []
+        def delayed_failure():
+            calls.append(1)
+            if len(calls) == 2:
+                raise ValueError("post-launch binding changed")
+        with patch(__name__ + ".launch", return_value=None):
+            reject(lambda: checked_launch(binaries[0], [], {}, cwd, hashes[0], delayed_failure))
+        require(len(calls) == 2, "post-launch verification not exercised")
+    print("identity_controls valid=4 rejected=7; synthetic filesystem/launch controls", flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--self-check", action="store_true")
     parser.add_argument("--runtime", type=Path)
+    parser.add_argument("--identity-receipt")
     for profile in ("debug", "release"):
         parser.add_argument("--" + profile, type=Path)
         parser.add_argument("--" + profile + "-root", type=Path)
@@ -311,7 +440,7 @@ def main():
     require(sys.platform == "win32", "Windows required")
     require(all(getattr(args, k) is not None for k in (
         "runtime", "debug", "release", "debug_root", "release_root",
-        "debug_sha256", "release_sha256")), "explicit build receipt arguments required")
+        "debug_sha256", "release_sha256", "identity_receipt")), "explicit build receipt arguments required")
     cwd = ordinary(args.runtime, True)
     roots = [ordinary(args.debug_root, True), ordinary(args.release_root, True)]
     for i, root in enumerate(roots):
@@ -326,9 +455,14 @@ def main():
         require(root in binary.parents, "executable outside build root")
         require(re.fullmatch(r"[0-9a-f]{64}", identity), "invalid expected SHA256")
         require(digest(binary) == identity, "build receipt executable mismatch")
+    expected = parse_identity_receipt(args.identity_receipt)
+    def verify():
+        verify_bindings(cwd, roots, binaries, identities, expected)
+    verify()
     self_check()
     for profile, binary, identity in zip(("debug", "release"), binaries, identities):
-        run_profile(binary, profile, identity, cwd)
+        run_profile(binary, profile, identity, cwd, verify)
+    verify()
     print("runner_complete profiles=2 cases=4", flush=True)
 
 
