@@ -1,0 +1,272 @@
+name: AI1 typed backing source transport and append
+# Review-only registration; exact reviewed head label required for activation.
+on:
+  pull_request:
+    types: [labeled]
+    branches: [dev/performance-phase6]
+permissions:
+  contents: read
+jobs:
+  composition:
+    if: >-
+      github.repository == 'larbob1/emulard' &&
+      github.event.pull_request.number == 168 &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'dev/performance-phase6-ai1-backing-typed-fixture-20261129' &&
+      github.event.label.name == format('bt-ok-{0}', github.event.pull_request.head.sha)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    outputs:
+      bundle_sha256: ${{ steps.pack.outputs.sha256 }}
+      bundle_bytes: ${{ steps.pack.outputs.bytes }}
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+    env:
+      EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+      EVENT_BASE: ${{ github.event.pull_request.base.sha }}
+      BASE_PIN: 08472987ffee011796d48d7c90114439a6a68908
+      FIXTURE_PIN: cde6fce594d5487b9fa5417505785c84f3adc6d4
+      PREPARATION_PIN: 617518fe402e9717e3998e5b716e90ede083bda4
+      COMPOSER_PIN: 92a830c8c758b07cd7782b049c7ed8c5f04fb2ef
+      WITNESS_PIN: bf2f29ba52b72fb12134ca6afcd0a77177681036
+      RUNNER_PARENT: ffef0618078613d1a5c1e26eb375b989e8da782e
+      RUNNER_BLOB: 61ba9bca09fa90f1cc09f03d883e23b6827ea4ee
+      EXPECTED_COMPOSED: d6c8b1bf8d0ece59f3d57bbfcef97721915349dd8c4ba5bb831335df88a52824
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: candidate
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 08472987ffee011796d48d7c90114439a6a68908
+          path: base
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: cde6fce594d5487b9fa5417505785c84f3adc6d4
+          path: fixtures
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 617518fe402e9717e3998e5b716e90ede083bda4
+          path: preparation
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 92a830c8c758b07cd7782b049c7ed8c5f04fb2ef
+          path: composer
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: bf2f29ba52b72fb12134ca6afcd0a77177681036
+          path: witness
+          persist-credentials: false
+      - name: Verify reviewed candidate and input checkouts
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/candidate"
+          [[ "$EXPECTED_HEAD" =~ ^[0-9a-f]{40}$ ]]
+          test "$EVENT_BASE" = "$BASE_PIN"
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          test "$(git rev-parse refs/remotes/origin/dev/performance-phase6)" = "$BASE_PIN"
+          test "$(git rev-list --parents -n 1 HEAD)" = "$EXPECTED_HEAD $RUNNER_PARENT"
+          test "$(git merge-base "$BASE_PIN" HEAD)" = "$BASE_PIN"
+          test "$(git diff --name-status "$RUNNER_PARENT" HEAD)" = "$(printf 'M\t.github/workflows/ai1-typed-backing-transport.yml')"
+          test "$(git diff --name-status "$BASE_PIN" HEAD)" = "$(printf 'A\t.github/workflows/ai1-backing-composition-linux.yml\nA\t.github/workflows/ai1-typed-backing-transport.yml\nA\ttools/backing_adapter_fixture.rs\nA\ttools/backing_adapter_witness.rs\nA\ttools/compose_backing_adapter.py\nA\ttools/prepare_composed_backing_receipts.py\nA\ttools/prepare_typed_backing_native.py\nA\ttools/test_transport_typed_backing_source.py\nA\ttools/transport_typed_backing_source.py')"
+          test "$(git hash-object --no-filters tools/prepare_composed_backing_receipts.py)" = "$RUNNER_BLOB"
+          test "$(git hash-object --no-filters tools/transport_typed_backing_source.py)" = "375310caa202122e8992a3609fd6968996375fdc"
+          test "$(git hash-object --no-filters tools/prepare_typed_backing_native.py)" = "f09e4330e1bae1567033aaab2619ac672101d7f4"
+          test "$(git hash-object --no-filters tools/test_transport_typed_backing_source.py)" = "891301538d88d110bb143caa4715dc6c6e8c3f23"
+          test "$(git hash-object --no-filters tools/backing_adapter_fixture.rs)" = "ff510b7a598120f8eed904e19dd84cab178f4e11"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          test "$(git -C ../base rev-parse HEAD)" = "$BASE_PIN"
+          test "$(git -C ../fixtures rev-parse HEAD)" = "$FIXTURE_PIN"
+          test "$(git -C ../preparation rev-parse HEAD)" = "$PREPARATION_PIN"
+          test "$(git -C ../composer rev-parse HEAD)" = "$COMPOSER_PIN"
+          test "$(git -C ../witness rev-parse HEAD)" = "$WITNESS_PIN"
+          printf 'head=%s\nbase=%s\nfixture=%s\npreparation=%s\ncomposer=%s\nwitness=%s\nrunner_blob=%s\n' "$EXPECTED_HEAD" "$BASE_PIN" "$FIXTURE_PIN" "$PREPARATION_PIN" "$COMPOSER_PIN" "$WITNESS_PIN" "$RUNNER_BLOB"
+      - name: Execute named synthetic transport controls
+        shell: bash
+        working-directory: candidate
+        run: python3 -I -B tools/test_transport_typed_backing_source.py
+      - name: Prepare and compose both disposable Linux arms
+        id: pack
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/candidate"
+          scratch="$(mktemp -d "$RUNNER_TEMP/backing-composition.XXXXXXXX")"
+          mkdir "$scratch/home"
+          python="$(command -v python3)"
+          "$python" --version
+          git --version
+          timeout --kill-after=30s 35m env -i PATH="$PATH" HOME="$scratch/home" LC_ALL=C GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 "$python" -I tools/prepare_composed_backing_receipts.py \
+            "$GITHUB_WORKSPACE/base" "$GITHUB_WORKSPACE/fixtures" \
+            "$GITHUB_WORKSPACE/preparation" "$GITHUB_WORKSPACE/composer" \
+            "$GITHUB_WORKSPACE/witness" "$scratch/prepared" | tee "$scratch/receipt.txt"
+          test "$(grep -Fxc 'Patched source prepared; compilation not attempted.' "$scratch/receipt.txt")" = 2
+          test "$(grep -Fxc 'PREIMAGE_BYTES_MATCH_ONLY; actual builder provenance and adapter review remain separate' "$scratch/receipt.txt")" = 1
+          test "$(grep -Fxc 'MATCHED_LINUX_PREPARATION_ONLY; no adapter, native build or gameplay proof' "$scratch/receipt.txt")" = 1
+          test "$(grep -Fxc 'COMPOSITION_DRY_RUN_ONLY' "$scratch/receipt.txt")" = 2
+          test "$(grep -Fxc 'COMPOSITION_APPLIED_ONLY' "$scratch/receipt.txt")" = 2
+          test "$(grep -c '^prepared_leaf=' "$scratch/receipt.txt")" = 192
+          test "$(grep -c '^composed_leaf=' "$scratch/receipt.txt")" = 194
+          test "$(grep -Fxc "composed_inventory=$EXPECTED_COMPOSED entries=194" "$scratch/receipt.txt")" = 1
+          test "$(grep -Fxc 'MATCHED_LINUX_COMPOSITION_ONLY; no native build or gameplay proof' "$scratch/receipt.txt")" = 1
+          test "$(tail -n 1 "$scratch/receipt.txt")" = 'MATCHED_LINUX_COMPOSITION_ONLY; no native build or gameplay proof'
+          sha256sum "$scratch/receipt.txt" | cut -d ' ' -f 1 | sed 's/^/receipt_sha256=/'
+          mkdir "$scratch/upload"
+          bundle="$scratch/upload/source.json"
+          timeout --kill-after=10s 3m "$python" -I -B tools/transport_typed_backing_source.py pack "$scratch/prepared/first" "$bundle" | tee "$scratch/pack.txt"
+          test "$(grep -Fxc 'TYPED_SOURCE_PACKED_ONLY' "$scratch/pack.txt")" = 1
+          test "$(grep -Fxc "transport_inventory=$EXPECTED_COMPOSED entries=194" "$scratch/pack.txt")" = 1
+          sha="$(sha256sum "$bundle" | cut -d ' ' -f 1)"
+          bytes="$(wc -c < "$bundle" | tr -d '[:space:]')"
+          [[ "$sha" =~ ^[0-9a-f]{64}$ && "$bytes" =~ ^[1-9][0-9]*$ ]]
+          test "$(grep -Fxc "bundle_sha256=$sha bytes=$bytes" "$scratch/pack.txt")" = 1
+          printf 'sha256=%s\nbytes=%s\npath=%s\n' "$sha" "$bytes" "$bundle" >> "$GITHUB_OUTPUT"
+      - name: Upload only exact source bundle
+        id: upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: typed-source-${{ github.event.pull_request.head.sha }}
+          path: ${{ steps.pack.outputs.path }}
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
+      - name: Confirm upload receipt
+        shell: bash
+        env:
+          ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
+          ARTIFACT_DIGEST: ${{ steps.upload.outputs.artifact-digest }}
+        run: |
+          set -euo pipefail
+          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ && "$ARTIFACT_DIGEST" =~ ^[0-9a-f]{64}$ ]]
+          printf 'transport_artifact_id=%s archive_sha256=%s\n' "$ARTIFACT_ID" "$ARTIFACT_DIGEST"
+  windows-source:
+    needs: composition
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+      EXPECTED_BASE: 08472987ffee011796d48d7c90114439a6a68908
+      BUNDLE_SHA256: ${{ needs.composition.outputs.bundle_sha256 }}
+      BUNDLE_BYTES: ${{ needs.composition.outputs.bundle_bytes }}
+      ARTIFACT_ID: ${{ needs.composition.outputs.artifact_id }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: candidate
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - name: Establish disposable source and exact raw helper inputs
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:EXPECTED_HEAD -cnotmatch '\A[0-9a-f]{40}\z') { throw 'invalid head' }
+          if ($env:BUNDLE_SHA256 -cnotmatch '\A[0-9a-f]{64}\z') { throw 'invalid digest' }
+          if ($env:BUNDLE_BYTES -cnotmatch '\A[1-9][0-9]*\z') { throw 'invalid byte count' }
+          if ($env:ARTIFACT_ID -cnotmatch '\A[1-9][0-9]*\z') { throw 'invalid artifact ID' }
+          $root = Join-Path $env:GITHUB_WORKSPACE 'candidate'
+          $actual = git -C $root rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $actual -cne $env:EXPECTED_HEAD) { throw 'head mismatch' }
+          $base = git -C $root rev-parse refs/remotes/origin/dev/performance-phase6
+          if ($LASTEXITCODE -ne 0 -or $base -cne $env:EXPECTED_BASE) { throw 'base mismatch' }
+          $scratch = Join-Path $env:RUNNER_TEMP ("typed-source-" + [guid]::NewGuid().ToString('N'))
+          if (Test-Path -LiteralPath $scratch) { throw 'existing scratch' }
+          New-Item -ItemType Directory -Path $scratch | Out-Null
+          $env:TYPED_SCRATCH = $scratch
+          Add-Content -Path $env:GITHUB_ENV -Value "TYPED_SCRATCH=$scratch" -Encoding utf8
+          @'
+          import hashlib, os, subprocess
+          from pathlib import Path
+          root = Path(os.environ["GITHUB_WORKSPACE"]) / "candidate"
+          scratch = Path(os.environ["TYPED_SCRATCH"])
+          pins = {
+              "transport_typed_backing_source.py": "375310caa202122e8992a3609fd6968996375fdc",
+              "prepare_typed_backing_native.py": "f09e4330e1bae1567033aaab2619ac672101d7f4",
+              "backing_adapter_fixture.rs": "ff510b7a598120f8eed904e19dd84cab178f4e11",
+          }
+          for name, pin in pins.items():
+              oid = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD:tools/"+name]).decode("ascii").strip()
+              if oid != pin:
+                  raise RuntimeError("input blob mismatch")
+              data = subprocess.check_output(["git", "-C", str(root), "cat-file", "blob", pin])
+              if hashlib.sha1(b"blob "+str(len(data)).encode("ascii")+b"\0"+data).hexdigest() != pin:
+                  raise RuntimeError("raw input mismatch")
+              with (scratch/name).open("xb") as stream:
+                  stream.write(data)
+              print(f"raw_helper={name} blob={pin} bytes={len(data)}")
+          '@ | python -I -B -
+          if ($LASTEXITCODE -ne 0) { throw 'raw helper preparation failed' }
+      - name: Download exact same-run source artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          artifact-ids: ${{ needs.composition.outputs.artifact_id }}
+          merge-multiple: true
+          path: ${{ env.TYPED_SCRATCH }}/incoming
+      - name: Verify bundle, transport and raw append
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          @'
+          import hashlib, json, os, re, subprocess, sys
+          from pathlib import Path
+          if not sys.flags.isolated or sys.flags.optimize or sys.version_info[:2] != (3,12):
+              raise RuntimeError("unexpected Python")
+          scratch = Path(os.environ["TYPED_SCRATCH"])
+          incoming = scratch / "incoming"
+          bundle = incoming / "source.json"
+          if set(incoming.iterdir()) != {bundle} or not bundle.is_file() or bundle.is_symlink():
+              raise RuntimeError("unexpected download layout")
+          if bundle.stat().st_size != int(os.environ["BUNDLE_BYTES"]) or bundle.stat().st_size > 48*1024*1024:
+              raise RuntimeError("bundle size mismatch")
+          sha = hashlib.sha256(bundle.read_bytes()).hexdigest()
+          if sha != os.environ["BUNDLE_SHA256"]:
+              raise RuntimeError("same-run bundle digest mismatch")
+          target = scratch / "source"
+          before = "d6c8b1bf8d0ece59f3d57bbfcef97721915349dd8c4ba5bb831335df88a52824"
+          after = "0a3de64592997b30c355ea8eb20818ce0d3d8e943fe41cf99f2a30f766b29a8c"
+          receiver = "crates/victory-gpu/src/backing_retirement.rs"
+          def run(args):
+              result = subprocess.run([sys.executable, "-I", "-B", *map(str,args)], check=True,
+                                      stdout=subprocess.PIPE, timeout=180)
+              out = result.stdout.decode("ascii").splitlines()
+              print("\n".join(out), flush=True)
+              return out
+          def inventory(lines, prefix, expected):
+              rows = [json.loads(x[len(prefix):]) for x in lines if x.startswith(prefix)]
+              names = [r[0] for r in rows]
+              if len(rows) != 194 or names != sorted(set(names)) or any(len(r)!=4 or r[1]!="100644" for r in rows):
+                  raise RuntimeError("invalid inventory receipt")
+              data = {r[0]:r[1:] for r in rows}
+              digest = hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=True, separators=(",",":")).encode("ascii")).hexdigest()
+              if digest != expected:
+                  raise RuntimeError("inventory receipt digest mismatch")
+              return data
+          unpack = run([scratch/"transport_typed_backing_source.py","unpack",bundle,target,"--expected-sha256",sha])
+          if unpack.count("TYPED_SOURCE_UNPACKED_ONLY") != 1 or unpack.count(f"bundle_sha256={sha} bytes={bundle.stat().st_size}") != 1:
+              raise RuntimeError("transport receipt mismatch")
+          original = inventory(unpack,"transport_leaf=",before)
+          command = [scratch/"prepare_typed_backing_native.py",target,scratch/"backing_adapter_fixture.rs"]
+          dry = run(command)
+          if dry.count("TYPED_FIXTURE_DRY_RUN_ONLY") != 1 or any(x.startswith("native_source_leaf=") for x in dry):
+              raise RuntimeError("dry receipt mismatch")
+          applied = run(command+["--apply"])
+          if applied.count("TYPED_FIXTURE_APPLIED_ONLY") != 1 or applied.count(f"actual_inventory={after} entries=194") != 1:
+              raise RuntimeError("apply receipt mismatch")
+          final = inventory(applied,"native_source_leaf=",after)
+          if original.keys() != final.keys() or {k for k in original if original[k]!=final[k]} != {receiver}:
+              raise RuntimeError("unexpected append delta")
+          if final[receiver] != ["100644","4ad54b973d7fc8ae559ff141335d538d421d163a","797f870cc3b1330b67d3db2081692b94e877d88d5bd49682bf77445301c04deb"]:
+              raise RuntimeError("appended receiver mismatch")
+          print("TYPED_WINDOWS_SOURCE_APPEND_ONLY; no compiler or gameplay proof")
+          '@ | python -I -B -
+          if ($LASTEXITCODE -ne 0) { throw 'source transport or append failed' }
