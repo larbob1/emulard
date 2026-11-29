@@ -3,6 +3,7 @@
 """Apply the caller-free terminal preview to a disposable paired checkout."""
 import argparse
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -57,6 +58,60 @@ def inventory_delta(before, after):
             if before.get(name) != after.get(name)}
 
 
+def inventory_digest(entries):
+    encoded = json.dumps(entries, sort_keys=True, ensure_ascii=True,
+                         separators=(",", ":")).encode("ascii")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def inventory_receipt(stage, entries):
+    print(f"inventory stage={stage} entries={len(entries)} "
+          f"raw_sha256={inventory_digest(entries)}", flush=True)
+
+
+def inverse_delta_receipt(before, after):
+    changed = inventory_delta(before, after)
+    print(f"inverse_delta count={len(changed)}", flush=True)
+    # Bound output even on unexpected inventory drift; escape control characters.
+    for name in sorted(changed)[:8]:
+        label = json.dumps(name, ensure_ascii=True)
+        if len(label) > 512:
+            label = "<overlong relative path>"
+        print(f"inverse_delta path={label} before={before.get(name)!r} "
+              f"after={after.get(name)!r}", flush=True)
+    return changed
+
+
+def effective_attrs(root):
+    names = (LIB, MODULE)
+    raw = git(root, "check-attr", "-z", "text", "eol", "--", *names)
+    fields = raw.split(b"\0")
+    if len(fields) != 13 or fields[-1] != b"":
+        raise ValueError("Unexpected Git attribute receipt framing")
+    observed = {}
+    for i in range(0, 12, 3):
+        name, attr, value = fields[i:i+3]
+        key = (name, attr)
+        if key in observed or not re.fullmatch(rb"[A-Za-z0-9_-]{1,32}", value):
+            raise ValueError("Unexpected Git attribute value or duplicate")
+        observed[key] = value
+    expected = {(name.encode("ascii"), attr) for name in names for attr in (b"text", b"eol")}
+    if observed.keys() != expected:
+        raise ValueError("Unexpected Git attribute paths")
+    for name in names:
+        key = name.encode("ascii")
+        print(f"attributes path={name} text={observed[key,b'text'].decode('ascii')} "
+              f"eol={observed[key,b'eol'].decode('ascii')}", flush=True)
+
+
+def checked_identity(info):
+    if getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise ValueError("Unexpected reparse point")
+    if info.st_ino <= 0:
+        raise ValueError("Unavailable filesystem identity")
+    return info.st_dev, info.st_ino
+
+
 def inverse_bytes(original, reversed_data):
     canonical = uniform_lf(original)
     if uniform_lf(reversed_data) != canonical or blob(canonical) != PRE:
@@ -82,7 +137,7 @@ def ordinary(path, directory):
             raise ValueError("Expected ordinary directory: " + str(path))
     elif not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         raise ValueError("Expected ordinary unaliased file: " + str(path))
-    return info.st_dev, info.st_ino
+    return checked_identity(info)
 
 
 def root_identity(root):
@@ -160,6 +215,8 @@ def main():
             return result
 
         before = snapshot(scan_status=True)
+        inventory_receipt("baseline", before)
+        effective_attrs(root)
         if before.get(LIB, (None,))[0] != "file" or MODULE in before:
             raise ValueError("Wrong prepared lib or module already exists")
         lib = root / LIB
@@ -178,33 +235,33 @@ def main():
             print("Dry check: exact pins, full inventory/status scan unchanged")
             return 0
 
-        def apply_and_verify():
+        def apply_and_verify(stage):
             git(root, "apply", "-", data=patch)
             after = snapshot()
             for name, pin in ((LIB, POST), (MODULE, NEW)):
                 if after.get(name, (None,))[0] != "file":
                     raise ValueError("Missing canonical postimage: " + name)
                 data = (root / name).read_bytes()
-                raw_receipt("forward", name, data)
+                raw_receipt(stage, name, data)
                 if (after[name] != ("file", hashlib.sha256(data).hexdigest())
-                        or blob(uniform_lf(data)) != pin):
+                        or blob(uniform_lf(data)) != pin
+                        or (name == MODULE and data != lf(data))):
                     raise ValueError("Wrong canonical postimage: " + name)
             expected = dict(before)
             expected.update({LIB: after[LIB], MODULE: after[MODULE]})
             if after != expected:
                 raise ValueError("Unexpected inventory delta; discard checkout")
+            inventory_receipt(stage, after)
             return after
 
-        after = apply_and_verify()
+        after = apply_and_verify("forward")
         git(root, "apply", "--reverse", "--check", "-", data=patch)
         if snapshot() != after:
             raise ValueError("Reverse check changed checkout; discard checkout")
         git(root, "apply", "--reverse", "-", data=patch)
         reversed_inventory = snapshot()
-        changed = inventory_delta(before, reversed_inventory)
-        for name in sorted(changed):
-            print(f"inverse_delta path={name} before={before.get(name)!r} "
-                  f"after={reversed_inventory.get(name)!r}", flush=True)
+        inventory_receipt("reverse", reversed_inventory)
+        changed = inverse_delta_receipt(before, reversed_inventory)
         if not changed <= {LIB} or reversed_inventory.get(LIB, (None,))[0] != "file":
             raise ValueError("Unexpected inverse inventory delta; discard checkout")
         reversed_data = lib.read_bytes()
@@ -221,7 +278,7 @@ def main():
             lib_id = ordinary(lib, directory=False)
             with lib.open("r+b") as stream:
                 info = os.fstat(stream.fileno())
-                if ((info.st_dev, info.st_ino) != lib_id or info.st_nlink != 1
+                if (checked_identity(info) != lib_id or info.st_nlink != 1
                         or not stat.S_ISREG(info.st_mode) or stream.read() != reversed_data
                         or ordinary(lib, directory=False) != lib_id
                         or root_identity(root) != identity):
@@ -233,9 +290,12 @@ def main():
             if ordinary(lib, directory=False) != lib_id or lib.read_bytes() != restored:
                 raise ValueError("Inverse restoration readback mismatch")
             raw_receipt("restored", LIB, restored)
-        if snapshot() != before:
+        restored_inventory = snapshot()
+        if restored_inventory != before:
             raise ValueError("Compound inverse did not restore exact raw inventory; discard checkout")
-        if apply_and_verify() != after:
+        print("inverse_outcome=" + ("restored" if restored != reversed_data else "noop"), flush=True)
+        inventory_receipt("inverse_complete", restored_inventory)
+        if apply_and_verify("reapply") != after:
             raise ValueError("Reapply did not reproduce exact raw inventory; discard checkout")
         git(root, "diff", "--check")
         if snapshot() != after:
