@@ -79,7 +79,7 @@ def run(args, cwd, timeout, capture=False, strict_stderr=False):
 
 
 def git(root, *args):
-    return run(["git", *args], root, 120, capture=True)
+    return run(["git", *args], root, 120, capture=True, strict_stderr=True)
 
 
 def verify_checkout(expected):
@@ -300,7 +300,7 @@ def warning_line(name):
 
 
 def core_warning_paths(raw):
-    need(0 < len(raw) <= 4096, "core warning length")
+    need(0 < len(raw) <= 4096 and b"\r" not in raw, "warning length or non-LF framing")
     lines = receipt_lines(raw)
     allowed = {warning_line(name): name for name in CORE_WARNING_PATHS}
     need(len(lines) <= len(allowed) and len(set(lines)) == len(lines) and
@@ -314,7 +314,9 @@ def warning_parser_controls():
     row2 = warning_line(second).encode("ascii")
     cases = [
         (row + b"\n", {first}),
-        (row + b"\r\n" + row2 + b"\r\n", {first, second}),
+        (row + b"\n" + row2 + b"\n", {first, second}),
+        (row + b"\r\n" + row2 + b"\r\n", None),
+        (row + b"\n" + row2 + b"\r\n", None),
         (row + b"\n" + row + b"\n", None),
         (row + b"\nerror: unrelated\n", None),
         (warning_line(LIB).encode("ascii") + b"\n", None),
@@ -334,8 +336,8 @@ def warning_parser_controls():
         else:
             need(expected is not None and result == expected, "unexpected warning parser acceptance")
             accepted += 1
-    need((accepted, rejected) == (2, 8), "warning parser control totals")
-    print("core_warning_controls accepted=2 rejected=8; synthetic framing only", flush=True)
+    need((accepted, rejected) == (2, 10), "warning parser control totals")
+    print("core_warning_controls accepted=2 rejected=10; synthetic framing only", flush=True)
 
 
 def warning_baseline(runtime, before):
@@ -343,31 +345,113 @@ def warning_baseline(runtime, before):
     return {name: (bound_bytes(runtime, before, name), attrs[name]) for name in CORE_WARNING_PATHS}
 
 
-def check_core_warnings(raw, runtime, core, identity, before, evidence):
+def diff_check(runtime):
+    p = subprocess.run(["git", "diff", "--check"], cwd=runtime, env=env(),
+                       timeout=120, capture_output=True)
+    print(f"diff_check exit={p.returncode} stdout={p.stdout[:4096]!r} "
+          f"stderr={p.stderr[:4096]!r}", flush=True)
+    need(p.returncode == 0 and p.stdout == b"", "diff check exit or stdout")
+    return p.stderr
+
+
+def check_warnings(raw, runtime, core, identity, before, evidence, phase,
+                   expected=None):
+    need(phase in ("core:apply", "native:apply", "final:diff"),
+         "warning phase not permitted")
     warned = core_warning_paths(raw)
+    if phase != "core:apply":
+        need(expected is not None and warned == expected,
+             "later warning set not established by accepted core apply")
     after = snap(core, runtime, identity)
     attrs = dict(zip(CORE_WARNING_PATHS, attr_lines(runtime, CORE_WARNING_PATHS), strict=True))
     for name in warned:
         data, old_attr = evidence[name]
-        need(b"\r\n" in data and old_attr in (
-            f"attributes path={name} text=auto eol=lf",
-            f"attributes path={name} text=set eol=lf"),
-            "warning lacks CRLF/attribute evidence: " + name)
+        _, _, crlf, lf, bare = newline_meta(data)
+        need(crlf > 0 and lf == bare == 0 and
+             old_attr == f"attributes path={name} text=auto eol=lf",
+             "warning lacks uniform CRLF/attribute evidence: " + name)
         need(attrs[name] == old_attr and before[name] == after.get(name) and
              bound_bytes(runtime, after, name) == data, "warned path changed: " + name)
-    # Reproduce the diagnostics independently on the final core state. This
-    # demonstrates a matching Git diagnostic, not historical subcommand identity.
-    replay = subprocess.run(["git", "diff", "--check"], cwd=runtime, env=env(),
-                            timeout=120, capture_output=True)
-    if (replay.returncode != 0 or replay.stdout != b"" or not replay.stderr):
-        print(f"core_warning_replay_failed exit={replay.returncode} "
-              f"stdout={replay.stdout[:4096]!r} stderr={replay.stderr[:4096]!r}", flush=True)
-        raise ValueError("warning replay failed")
-    need(core_warning_paths(replay.stderr) == warned, "warning replay set differs")
+    # Independently reproduce exact diagnostic bytes, not historical attribution.
+    need(diff_check(runtime) == raw, "warning replay bytes differ")
     need(snap(core, runtime, identity) == after and
-         attr_lines(runtime, CORE_WARNING_PATHS) == list(attrs.values()), "warning replay changed source")
+         attr_lines(runtime, CORE_WARNING_PATHS) == list(attrs.values()),
+         "warning replay changed source or attributes")
     for name in sorted(warned):
-        print(f"core_warning_reproduced path={name} scope=provisional-core-apply", flush=True)
+        print(f"warning_reproduced path={name} scope=provisional-{phase}", flush=True)
+    return warned
+
+
+def warning_replay_controls(core):
+    # Real Git, disposable title-free checkout. Only root pin is replaced by a
+    # toy identity adapter; actual inventory, attr, byte and replay code runs.
+    class Toy:
+        inventory = staticmethod(core.inventory)
+        root_identity = staticmethod(lambda root: (path_identity(root, True),
+                                                    path_identity(root / ".git", True)))
+
+    with tempfile.TemporaryDirectory(prefix="ai1-warning-control-") as tmp:
+        root = Path(tmp).resolve(strict=True)
+        git(root, "init", "-q", "--template=")
+        git(root, "config", "core.autocrlf", "false")
+        git(root, "config", "core.safecrlf", "warn")
+        (root / ".gitattributes").write_bytes(b"*.rs text=auto eol=lf\n")
+        for name in CORE_WARNING_PATHS:
+            p = root / name
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(b"a\nb\n")
+        selected = root / "selected.rs"
+        selected.write_bytes(b"old\n")
+        git(root, "add", "--", ".")
+        first, second = CORE_WARNING_PATHS[:2]
+        p, q = root / first, root / second
+        ident = Toy.root_identity(root)
+
+        def baseline():
+            inv = snap(Toy, root, ident)
+            return inv, warning_baseline(root, inv)
+
+        def witness(raw, inv, evidence, phase, expected=None):
+            return check_warnings(raw, root, Toy, ident, inv, evidence, phase, expected)
+
+        def reject(label, call):
+            try:
+                call()
+            except ValueError:
+                print("warning_control rejected=" + label, flush=True)
+            else:
+                raise ValueError("unexpected warning control acceptance: " + label)
+
+        p.write_bytes(b"a\r\nb\r\n")
+        q.write_bytes(b"a\r\nb\r\n")
+        inv, evidence = baseline()
+        selected.write_bytes(b"new\n")
+        raw = diff_check(root)
+        wanted = {first, second}
+        need(witness(raw, inv, evidence, "core:apply") == wanted, "positive replay")
+        need(witness(raw, inv, evidence, "native:apply", wanted) == wanted, "native replay")
+        need(witness(raw, inv, evidence, "final:diff", wanted) == wanted, "final replay")
+        reject("dry-phase", lambda: witness(raw, inv, evidence, "core:dry"))
+        reject("later-unestablished", lambda: witness(raw, inv, evidence, "native:apply", set()))
+        reject("reordered", lambda: witness(b"\n".join(reversed(raw.splitlines())) + b"\n",
+                                           inv, evidence, "core:apply"))
+        reject("missing-path", lambda: witness(raw.splitlines()[0] + b"\n",
+                                              inv, evidence, "core:apply"))
+        p.write_bytes(b"x\r\nb\r\n")
+        reject("changed-bytes", lambda: witness(raw, inv, evidence, "core:apply"))
+        p.write_bytes(b"a\r\nb\n")
+        mixed_inv, mixed_evidence = baseline()
+        reject("mixed", lambda: witness(raw, mixed_inv, mixed_evidence, "core:apply"))
+        p.write_bytes(b"a\r\nb\rc\r\n")
+        bare_inv, bare_evidence = baseline()
+        reject("bare-cr", lambda: witness(raw, bare_inv, bare_evidence, "core:apply"))
+        p.write_bytes(b"a\r\nb\r\n")
+        (root / ".gitattributes").write_bytes(b"*.rs text eol=lf\n")
+        reject("changed-attributes", lambda: witness(raw, inv, evidence, "core:apply"))
+        (root / ".gitattributes").write_bytes(b"*.rs text=auto eol=lf\n")
+        selected.write_bytes(b"new \n")
+        reject("whitespace", lambda: witness(raw, inv, evidence, "core:apply"))
+        print("warning_replay_controls accepted=3 rejected=9; disposable Git only", flush=True)
 
 
 def core_prefix(before, original, attrs):
@@ -414,9 +498,9 @@ def prepare(runtime, core):
     before = snap(core, runtime, identity)
     original = bound_bytes(runtime, before, LIB)
     attrs = attr_lines(runtime)
-    warning_evidence = warning_baseline(runtime, before)
     need(snap(core, runtime, identity) == before, "baseline changed while reading receipts")
     old = before
+    core_warned = set()
     for path, delta in ((CORE, {LIB, MODULE}), (NATIVE, {MODULE})):
         cmd = [sys.executable, "-B", ROOT / path, runtime]
         dry = preparer_receipts(cmd, path + ":dry")
@@ -429,8 +513,15 @@ def prepare(runtime, core):
         else:
             require_receipts(dry, [["Dry check: exact native fixture pre/post pins and unchanged inventory"]],
                              path + ":dry")
-        warning_check = (lambda raw: check_core_warnings(raw, runtime, core, identity,
-                                                        before, warning_evidence)) if path == CORE else None
+        warning_evidence = warning_baseline(runtime, old)
+        need(snap(core, runtime, identity) == old, "apply warning baseline drift")
+        phase = "core:apply" if path == CORE else "native:apply"
+        observed_warnings = set()
+
+        def warning_check(raw):
+            observed_warnings.update(check_warnings(raw, runtime, core, identity, old,
+                                                    warning_evidence, phase, core_warned))
+
         applied = preparer_receipts(cmd + ["--apply"], path + ":apply", warning_check)
         new = snap(core, runtime, identity)
         changed = {k for k in old.keys() | new.keys() if old.get(k) != new.get(k)}
@@ -443,6 +534,7 @@ def prepare(runtime, core):
                  "core receipt snapshot or attributes changed")
             require_receipts(applied, core_apply_alternatives(before, new, original, post, module, attrs),
                              path + ":apply")
+            core_warned = observed_warnings.copy()
         else:
             need(old.keys() == new.keys(), "native added unexpected path")
             require_receipts(applied, [["Applied native fixture: exact one-path inventory delta and inverse/reapply"]],
@@ -454,8 +546,17 @@ def prepare(runtime, core):
     need(blob(bound_bytes(runtime, old, MODULE)) == "88abde5c80dab3a95de9e9c2986c3b17dc51185f",
          "final module pin")
     need(git(runtime, "rev-parse", "HEAD").decode().strip() == UPSTREAM, "wrong upstream")
-    git(runtime, "diff", "--check")
-    need(snap(core, runtime, identity) == old, "source changed after preparation")
+    final_evidence = warning_baseline(runtime, old)
+    need(snap(core, runtime, identity) == old, "final warning baseline drift")
+    final_stderr = diff_check(runtime)
+    if final_stderr:
+        check_warnings(final_stderr, runtime, core, identity, old, final_evidence,
+                       "final:diff", core_warned)
+    else:
+        need(not core_warned, "final warning set disappeared")
+    need(snap(core, runtime, identity) == old and
+         warning_baseline(runtime, old) == final_evidence,
+         "source or attributes changed after preparation")
     return identity, old
 
 
@@ -524,6 +625,7 @@ def main():
     warning_parser_controls()
     sys.dont_write_bytecode = True
     import prepare_ai6_delivery_terminal_preview as core
+    warning_replay_controls(core)
     run([sys.executable, "-B", ROOT / PARENT, "--self-check"], ROOT, 120)
     with tempfile.TemporaryDirectory(prefix="ai1-delivery-terminal-") as tmp:
         owned = Path(tmp).resolve(strict=True)
