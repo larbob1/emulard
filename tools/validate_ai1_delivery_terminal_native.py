@@ -170,6 +170,10 @@ def preparer_receipts(cmd, phase):
         print(f"preparer_failed phase={phase} exit={p.returncode} "
               f"stdout={bounded(p.stdout)} stderr={bounded(p.stderr)}", flush=True)
         raise subprocess.CalledProcessError(p.returncode, cmd)
+    if p.stderr != b"":
+        print(f"preparer_stderr_rejected phase={phase} stdout={bounded(p.stdout)} "
+              f"stderr={bounded(p.stderr)}", flush=True)
+        raise ValueError("unexpected successful preparer stderr: " + phase)
     try:
         return receipt_lines(p.stdout)
     except (ValueError, UnicodeError):
@@ -185,6 +189,48 @@ def require_receipts(actual, alternatives, phase):
         raise ValueError("unexpected preparer receipt sequence: " + phase)
     for line in actual:
         print(line, flush=True)
+
+
+def receipt_child_controls():
+    # Actual isolated Python children, no runtime or fixture inputs.
+    cases = [
+        ("lf", b"control\n", b"", 0, ["control"]),
+        ("crlf", b"control\r\n", b"", 0, ["control"]),
+        ("stderr", b"control\n", b"unexpected diagnostic\n", 0, ValueError),
+        ("warning", b"control\n", b"warning: unexpected\n", 0, ValueError),
+        ("whitespace-stderr", b"control\n", b"\n", 0, ValueError),
+        ("oversize-stderr", b"control\n", b"x" * 65537, 0, ValueError),
+        ("nonzero", b"control\n", b"failure\n", 1, subprocess.CalledProcessError),
+        ("missing-lf", b"control", b"", 0, ValueError),
+        ("bare-cr", b"control\rcontrol\n", b"", 0, ValueError),
+        ("nonascii", b"\xff\n", b"", 0, UnicodeError),
+        ("oversize-stdout", b"x" * 65537 + b"\n", b"", 0, ValueError),
+    ]
+    accepted = rejected = 0
+    for name, stdout, stderr, status, expected in cases:
+        # Keep child command small on Windows, including oversize controls.
+        def expression(data):
+            if len(data) > 1024:
+                return repr(data[:1]) + "*" + str(len(data) - int(data.endswith(b"\n"))) + (
+                    "+b'\\n'" if data.endswith(b"\n") else "")
+            return repr(data)
+        program = ("import sys; sys.stdout.buffer.write(" + expression(stdout) +
+                   "); sys.stderr.buffer.write(" + expression(stderr) +
+                   "); sys.exit(" + str(status) + ")")
+        try:
+            result = preparer_receipts([sys.executable, "-B", "-c", program],
+                                       "self-check:" + name)
+        except (ValueError, UnicodeError, subprocess.CalledProcessError) as exc:
+            need(isinstance(expected, type) and type(exc) is expected
+                 or expected is UnicodeError and isinstance(exc, UnicodeError),
+                 "wrong child control rejection: " + name)
+            rejected += 1
+        else:
+            need(isinstance(expected, list) and result == expected,
+                 "unexpected child control acceptance: " + name)
+            accepted += 1
+    need((accepted, rejected) == (2, 9), "child control totals")
+    print("preparer_child_controls accepted=2 rejected=9; synthetic child processes", flush=True)
 
 
 def bound_bytes(runtime, inv, name):
@@ -378,6 +424,7 @@ def main():
     ns = parser.parse_args()
     need(sys.platform == "win32" and sys.version_info >= (3, 12), "Windows Python 3.12+ required")
     verify_checkout(ns.expected_head)
+    receipt_child_controls()
     sys.dont_write_bytecode = True
     import prepare_ai6_delivery_terminal_preview as core
     run([sys.executable, "-B", ROOT / PARENT, "--self-check"], ROOT, 120)
