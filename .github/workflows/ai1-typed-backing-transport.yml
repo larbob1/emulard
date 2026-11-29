@@ -28,7 +28,7 @@ jobs:
       PREPARATION_PIN: 617518fe402e9717e3998e5b716e90ede083bda4
       COMPOSER_PIN: 92a830c8c758b07cd7782b049c7ed8c5f04fb2ef
       WITNESS_PIN: bf2f29ba52b72fb12134ca6afcd0a77177681036
-      RUNNER_PARENT: a5bc348be7298d905a8438d1331944ff862bdb36
+      RUNNER_PARENT: ffef0618078613d1a5c1e26eb375b989e8da782e
       RUNNER_BLOB: 61ba9bca09fa90f1cc09f03d883e23b6827ea4ee
       EXPECTED_COMPOSED: d6c8b1bf8d0ece59f3d57bbfcef97721915349dd8c4ba5bb831335df88a52824
     steps:
@@ -170,14 +170,10 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          if ($env:EXPECTED_HEAD -cnotmatch '^[0-9a-f]{40}
- -or
-              $env:BUNDLE_SHA256 -cnotmatch '^[0-9a-f]{64}
- -or
-              $env:BUNDLE_BYTES -cnotmatch '^[1-9][0-9]*
- -or
-              $env:ARTIFACT_ID -cnotmatch '^[1-9][0-9]*
-) { throw 'invalid handoff' }
+          if ($env:EXPECTED_HEAD -cnotmatch '\A[0-9a-f]{40}\z') { throw 'invalid head' }
+          if ($env:BUNDLE_SHA256 -cnotmatch '\A[0-9a-f]{64}\z') { throw 'invalid digest' }
+          if ($env:BUNDLE_BYTES -cnotmatch '\A[1-9][0-9]*\z') { throw 'invalid byte count' }
+          if ($env:ARTIFACT_ID -cnotmatch '\A[1-9][0-9]*\z') { throw 'invalid artifact ID' }
           $root = Join-Path $env:GITHUB_WORKSPACE 'candidate'
           $actual = git -C $root rev-parse HEAD
           if ($LASTEXITCODE -ne 0 -or $actual -cne $env:EXPECTED_HEAD) { throw 'head mismatch' }
