@@ -500,8 +500,23 @@ CONFIG_KEYS = (
     "VICTORY_DISK_WORKERS", "VICTORY_MAP_SKIP_SAME", "VICTORY_MAP_DIFF",
     "VICTORY_MAP_RUNS", "VICTORY_MAP_DIFF_RUNS", "VICTORY_MAP_ALIAS_DIRECT",
     "VICTORY_BACK_AVX2", "VICTORY_BACK_SPARSE_MERGE",
-    "VICTORY_TEXTURE_VIEW_ESTIMATE",
+    "VICTORY_TEXTURE_VIEW_ESTIMATE", "VICTORY_TEXTURE_BACK",
+    "VICTORY_KEEP_SNAPSHOTS", "VICTORY_LATE_WAIT_WRITES", "VICTORY_LATE_WAIT_LISTS",
+    "VICTORY_CARD_FETCH_INFLIGHT", "VICTORY_QUEUE_WAIT", "VICTORY_SPLIT_WAITS",
+    "VICTORY_CUT_WAITS", "VICTORY_WAIT_FORCE", "VICTORY_WAIT_ASK",
+    "VICTORY_ASYNC_SUBMIT", "VICTORY_JOIN_PARTS", "VICTORY_ASYNC_PRESENT",
+    "VICTORY_JOIN_MOST", "VICTORY_JOIN_LISTS", "VICTORY_XMEM_BACKING_DIR",
+    "VICTORY_BACK_OWN_VIEW", "VICTORY_INPLACE", "VICTORY_DIRECT_WRITES",
+    "VICTORY_PAGE_WRITES", "VICTORY_BACK_REHASH", "VICTORY_SNAPSHOT_CAP",
+    "VICTORY_DISK_RETRY", "VICTORY_DISK_TRACE", "VICTORY_REFRESH_ONCE",
 )
+
+APP_PINS = {
+    "Cargo.toml": "4e21b692d66103d990003164b6f1e4f700bc4086",
+    "apps/victory/Cargo.toml": "5fddd5b226721a3046e2c8ed8fc2c10403ee2925",
+    "apps/victory/src/main.rs": "ead9f7c88f11e84ee0541120f706ee214334a9f5",
+}
+EXPECTED_BIN = "victory"
 
 
 def need(condition, message):
@@ -513,7 +528,7 @@ def emit(kind, **data):
     print(kind + " " + json.dumps(data, sort_keys=True, ensure_ascii=True), flush=True)
 
 
-def clean_env():
+def clean_env(git_config):
     # Title-free CI default request; preserve only the explicitly supplied
     # toolchain homes, never ambient runtime flags or compiler overrides.
     deny = ("VICTORY_", "GIT_", "CARGO_", "RUST", "AI0_", "AI1_", "AI2_",
@@ -522,7 +537,48 @@ def clean_env():
     env = {k: v for k, v in os.environ.items()
            if k.upper() in keep or not k.upper().startswith(deny)}
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_CONFIG_GLOBAL"] = str(git_config)
+    env["GIT_CONFIG_SYSTEM"] = str(git_config)
+    env["GIT_TERMINAL_PROMPT"] = "0"
     return env
+
+
+def bind_process_env(env):
+    # The frozen helper uses subprocesses without an env argument.
+    # Mutate only this isolated runner process before loading that helper.
+    os.environ.clear()
+    os.environ.update(env)
+    need(dict(os.environ) == env, "process environment binding mismatch")
+
+
+def checked_git_config(root):
+    # Reject local config include/command/filter rewriting; global/system
+    # config are disabled or explicitly empty in the common process env.
+    keys = git(root, "config", "--local", "--no-includes", "--name-only", "--list")
+    blocked = ("include.", "includeif.", "filter.", "url.", "credential.",
+               "alias.", "diff.", "merge.", "core.fsmonitor", "core.hookspath",
+               "core.sshcommand", "core.attributesfile", "core.worktree",
+               "core.excludesfile")
+    names = keys.decode("utf-8", "strict").lower().splitlines()
+    need(not any(k.startswith(blocked) for k in names), "unsafe local Git config")
+
+
+def check_cargo_config(work, env):
+    # Homes provisioned by the later registered workflow; no ambient
+    # ancestor or user Cargo config. The prepared source's tracked config
+    # is separately covered by its complete source inventory.
+    for key in ("CARGO_HOME", "RUSTUP_HOME"):
+        path = Path(env[key])
+        need(path.is_absolute(), "toolchain home must be absolute")
+        ordinary(path, True)
+        need(not path.is_relative_to(work) and not work.is_relative_to(path),
+             "toolchain home must be separate from rehearsal workspace")
+    roots = [Path(env["CARGO_HOME"]), work, *work.parents]
+    for root in roots:
+        for config in (root / "config", root / "config.toml") if root == roots[0] else (
+                root / ".cargo" / "config", root / ".cargo" / "config.toml"):
+            need(not os.path.lexists(config), "ambient Cargo configuration")
 
 
 def command(args, cwd, env, timeout=1800, *, payload=None, capture=False):
@@ -547,6 +603,20 @@ def ordinary(path, directory):
          "unexpected path kind: " + str(path))
     need(info.st_ino != 0, "missing file identity")
     return info
+
+
+def raw_child(root, value, directory=False):
+    # Inspect the original spelling before any resolution can conceal a
+    # reparse point or symlink. Refuse traversal and alternate spellings.
+    path = Path(value)
+    need(path.is_absolute() and ".." not in path.parts and
+         path.is_relative_to(root) and path != root, "raw path outside root")
+    ordinary(root, True)
+    for ancestor in reversed(path.parents):
+        if ancestor != root and ancestor.is_relative_to(root):
+            ordinary(ancestor, True)
+    info = ordinary(path, directory)
+    return path, info
 
 
 def full_inventory(root):
@@ -602,6 +672,7 @@ def verify_inputs(expected_head, lf):
          "candidate head mismatch")
     need(git(ROOT, "merge-base", BASE, expected_head).decode().strip() == BASE,
          "unexpected base")
+    checked_git_config(ROOT)
     changes = git(ROOT, "diff", "--name-status", "--no-renames", BASE, expected_head)
     need(sorted(changes.decode().splitlines()) ==
          sorted(["A\t" + R2_PATCH, "A\t" + SELF]), "candidate additive scope")
@@ -681,7 +752,11 @@ def prepare(target, scope, calculate, combined, env):
     target = target.resolve(strict=True)
     need(git(target, "rev-parse", "HEAD").decode().strip() == UPSTREAM,
          "runtime revision mismatch")
+    checked_git_config(target)
     lf = scope["lf"]
+    for name, pin in APP_PINS.items():
+        path, _ = raw_child(target, str(target / name))
+        need(blob(lf(path.read_bytes())) == pin, "app/workspace source pin: " + name)
     pristine = full_inventory(target)
     historical = scope["source_inventory"](target)
     need(len(historical) == 192, "historical source roster count")
@@ -775,18 +850,66 @@ def file_hash(path):
     return h.hexdigest()
 
 
+def eligible_binary(package, root, profile):
+    need(profile in ("release", "diag"), "unexpected profile")
+    manifest, _ = raw_child(root, package["manifest_path"])
+    need(manifest == root / "apps/victory/Cargo.toml" and
+         package["name"] == "victory" and package["version"] == "0.1.0",
+         "unexpected package")
+    need(set(package["features"]) == {"diagnostics"} and
+         package.get("default_run") is None, "unexpected feature/default-run contract")
+    need(package["features"]["diagnostics"] == [
+         "victory-core/diagnostics", "victory-hle/diagnostics",
+         "victory-loader/diagnostics", "victory-shader/diagnostics"],
+         "diagnostic feature definition")
+    features = ["diagnostics"] if profile == "diag" else []
+    bins = [t for t in package["targets"] if "bin" in t["kind"]]
+    need(len(bins) == 1 and bins[0]["name"] == EXPECTED_BIN,
+         "unexpected declared binary roster")
+    spec = bins[0]
+    src, _ = raw_child(root, spec["src_path"])
+    need(src == root / "apps/victory/src/main.rs" and
+         spec["kind"] == ["bin"] and spec["crate_types"] == ["bin"] and
+         not spec.get("required-features", []) and
+         not spec.get("required_features", []),
+         "unexpected binary target contract")
+    return spec, features
+
+
+def select_binary_receipt(objects, package_id, spec, features):
+    finals = [i for i, obj in enumerate(objects)
+              if obj.get("reason") == "build-finished"]
+    need(finals == [len(objects) - 1] and
+         objects[finals[0]].get("success") is True, "Cargo final receipt")
+    matches = [obj for obj in objects[:-1]
+               if obj.get("reason") == "compiler-artifact" and
+               obj.get("package_id") == package_id and
+               "bin" in obj.get("target", {}).get("kind", [])]
+    need(len(matches) == 1, "incomplete/duplicate binary roster")
+    obj = matches[0]
+    actual = obj["target"]
+    need(all(actual.get(k) == spec.get(k)
+             for k in ("name", "kind", "crate_types", "src_path")) and
+         sorted(obj.get("features", [])) == features and
+         obj.get("fresh") is False and obj.get("profile", {}).get("test") is False and
+         isinstance(obj.get("executable"), str) and bool(obj["executable"]),
+         "unexpected binary identity/feature/profile receipt")
+    return obj
+
+
 def build_profile(root, target, profile, env, arm, source_digest):
     need(not target.exists(), "build target already exists")
     feature_args = ["--features", "diagnostics"] if profile == "diag" else []
     metadata = command(rust_command("cargo", ["metadata", "--locked", "--no-deps",
                        "--format-version", "1", *feature_args]),
                        root, env, capture=True)
-    packages = [p for p in json.loads(metadata.stdout)["packages"] if p["name"] == "victory"]
-    need(len(packages) == 1, "victory package identity")
+    doc = json.loads(metadata.stdout)
+    need(Path(doc["workspace_root"]) == root, "workspace identity")
+    packages = [p for p in doc["packages"] if p["name"] == "victory"]
+    need(len(packages) == 1 and packages[0]["id"] in doc["workspace_members"],
+         "victory package identity")
     package = packages[0]
-    need(Path(package["manifest_path"]).resolve(strict=True).is_relative_to(root),
-         "package outside prepared source")
-    bins = {t["name"] for t in package["targets"] if "bin" in t["kind"]}
+    spec, features = eligible_binary(package, root, profile)
     args = ["build", "--locked", "-p", "victory",
             "--release" if profile == "release" else "--profile"]
     if profile == "diag":
@@ -796,35 +919,26 @@ def build_profile(root, target, profile, env, arm, source_digest):
     p = command(rust_command("cargo", args), root, env, capture=True)
     print(p.stderr.decode("utf-8", "backslashreplace"), flush=True)
     objects = [json.loads(line) for line in p.stdout.splitlines() if line.strip()]
-    finals = [x for x in objects if x.get("reason") == "build-finished"]
-    need(len(finals) == 1 and finals[0].get("success") is True, "Cargo final receipt")
-    artifacts = []
-    names = set()
-    for obj in objects:
-        if (obj.get("reason") != "compiler-artifact" or
-                obj.get("package_id") != package["id"] or
-                "bin" not in obj.get("target", {}).get("kind", [])):
-            continue
-        name = obj["target"]["name"]
-        need(name in bins and name not in names and obj.get("fresh") is False
-             and bool(obj.get("executable")), "unexpected or stale binary artifact")
-        path = Path(obj["executable"]).resolve(strict=True)
-        need(path.is_relative_to(target.resolve(strict=True)), "artifact outside fresh target")
-        info = ordinary(path, False)
-        sha = file_hash(path)
-        need(info.st_size > 0 and ordinary(path, False).st_size == info.st_size
-             and file_hash(path) == sha, "unstable binary bytes")
-        names.add(name)
-        artifacts.append({"name": name, "path": str(path), "sha256": sha,
-                          "size": info.st_size, "identity": [info.st_dev, info.st_ino],
-                          "features": sorted(obj.get("features", []))})
-    need(bool(artifacts), "no fresh victory binary")
-    # Actual Cargo-selected bin roster is emitted; independent review must
-    # confirm required-feature/default-target completeness before activation.
+    obj = select_binary_receipt(objects, package["id"], spec, features)
+    path, info = raw_child(target, obj["executable"])
+    need(path == target / TARGET / profile / "victory.exe",
+         "unexpected output profile path")
+    sha = file_hash(path)
+    after = ordinary(path, False)
+    need(info.st_size > 0 and
+         (after.st_dev, after.st_ino, after.st_size) ==
+         (info.st_dev, info.st_ino, info.st_size) and file_hash(path) == sha,
+         "unstable binary bytes or identity")
+    artifact = {"name": EXPECTED_BIN, "path": str(path), "sha256": sha,
+                "size": info.st_size, "identity": [info.st_dev, info.st_ino],
+                "features": features, "cargo_profile": obj["profile"]}
     emit("binary_receipt", arm=arm, profile=profile, args=args,
-         package=package["id"], declared_bins=sorted(bins),
-         source_digest=source_digest, artifacts=artifacts, toolchain=TOOLCHAIN)
-    return artifacts
+         package=package["id"], declared_bins=[EXPECTED_BIN],
+         source_digest=source_digest, artifacts=[artifact], toolchain=TOOLCHAIN,
+         requested={k: env.get(k) for k in CONFIG_KEYS},
+         effective_gameplay="not observed", configured_workers="not observed",
+         started_workers="not observed")
+    return [artifact]
 
 
 def main():
@@ -835,15 +949,27 @@ def main():
     p.add_argument("--workspace", type=Path, required=True)
     a = p.parse_args()
     need(os.name == "nt" and sys.version_info >= (3, 12), "Windows Python 3.12+ only")
-    env = clean_env()
-    scope = helper(a.helper.resolve(strict=True))
-    calculate = scope["load_preview"](a.preview.resolve(strict=True))
-    verify_inputs(a.expected_head, scope["lf"])
-    work = a.workspace.resolve()
-    need(not work.exists() and not work.is_relative_to(ROOT) and
-         not ROOT.is_relative_to(work), "fresh external workspace required")
+    work = a.workspace.absolute()
+    need(work == work.resolve() and not work.exists() and
+         not work.is_relative_to(ROOT) and not ROOT.is_relative_to(work),
+         "fresh ordinary external workspace required")
     ordinary(work.parent, True)
     work.mkdir()
+    git_config = work / "empty.gitconfig"
+    with git_config.open("xb"):
+        pass
+    env = clean_env(git_config)
+    bind_process_env(env)
+    check_cargo_config(work, env)
+    helper_root = a.helper.absolute()
+    preview_root = a.preview.absolute()
+    ordinary(helper_root, True)
+    ordinary(preview_root, True)
+    checked_git_config(helper_root)
+    checked_git_config(preview_root)
+    scope = helper(helper_root)
+    calculate = scope["load_preview"](preview_root)
+    verify_inputs(a.expected_head, scope["lf"])
     # Retain all outputs in the external scratch workspace; no install,
     # title launch, owner filesystem, or automatic deletion of receipts.
     rust = command(rust_command("rustc", ["--version", "--verbose"]),
@@ -855,7 +981,8 @@ def main():
     need(cargo.startswith("cargo 1.98.1 "), "unexpected Cargo toolchain")
     emit("toolchain_receipt", rust=rust, cargo=cargo,
          requested={k: env.get(k) for k in CONFIG_KEYS},
-         effective_gameplay="not observed")
+         effective_gameplay="not observed", configured_workers="not observed",
+         started_workers="not observed")
     control = work / "control"
     candidate = work / "candidate"
     pristine0, common0, source0, routes0 = prepare(control, scope, calculate, False, env)
@@ -882,7 +1009,8 @@ def main():
             need(full_inventory(root) == source, "build source drift")
         emit("arm_complete", arm=arm, suites=len(PLAN),
              named_passes=sum(len(row["names"]) for row in PLAN), builds=2)
-    need(len({tuple(a["identity"]) for a in artifacts}) == len(artifacts)
+    need(len(artifacts) == 4 and
+         len({tuple(a["identity"]) for a in artifacts}) == len(artifacts)
          and len({a["path"] for a in artifacts}) == len(artifacts),
          "aliased build artifacts")
     for artifact in artifacts:
