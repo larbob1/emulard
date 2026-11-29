@@ -1,5 +1,5 @@
 name: AI5 exact standalone projection receipts
-# Separate, title-free, no runtime build. Authorized reviewer applies ai5-projection-ok-<exact head>.
+# Separate, title-free, no runtime build. Authorized reviewer applies p5-ok-<exact head>.
 on:
   pull_request:
     types: [labeled]
@@ -12,7 +12,7 @@ jobs:
       github.event.pull_request.number == 161 &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.head_ref == 'dev/performance-phase6-ai1-ai5-projection-725998-7259990784' &&
-      github.event.label.name == format('ai5-projection-ok-{0}', github.event.pull_request.head.sha)
+      github.event.label.name == format('p5-ok-{0}', github.event.pull_request.head.sha)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
