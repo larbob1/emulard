@@ -1,0 +1,187 @@
+name: AI1 HLE backing integration preparation and native gate
+on:
+  pull_request:
+    types: [opened, synchronize, labeled]
+    branches: [dev/performance-phase6]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  prepared:
+    if: >-
+      github.repository == 'larbob1/emulard' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'dev/performance-phase6-ai1-backing-hle-facade-20261129' &&
+      github.event.pull_request.base.sha == '08472987ffee011796d48d7c90114439a6a68908' &&
+      (github.event.action != 'labeled' ||
+       github.event.label.name == format('hl-ok-{0}', github.event.pull_request.head.sha))
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+      TOOLCHAIN: 1.98.1-x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: candidate
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: b92a90e322dfb78115fc1c98f2d545e220681d38
+          path: accepted
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          github-token: ${{ github.token }}
+          run-id: 46319571965
+          artifact-ids: 15333790150
+          merge-multiple: true
+          path: incoming
+      - name: Execute pinned source-only preparation on disposable tree
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          @'
+          import hashlib, json, os, runpy, subprocess, sys
+          from pathlib import Path
+          w = Path(os.environ["GITHUB_WORKSPACE"])
+          candidate, accepted = w / "candidate", w / "accepted"
+          scratch = Path(os.environ["RUNNER_TEMP"]) / "hle-backing"
+          scratch.mkdir(exist_ok=False)
+          base = "08472987ffee011796d48d7c90114439a6a68908"
+          head = os.environ["EXPECTED_HEAD"]
+          def git(root,*args):
+              return subprocess.check_output(["git","-C",str(root),*args])
+          assert git(candidate,"rev-parse","HEAD").decode().strip()==head
+          assert git(candidate,"rev-parse","refs/remotes/origin/dev/performance-phase6").decode().strip()==base
+          assert git(candidate,"merge-base",base,head).decode().strip()==base
+          assert git(candidate,"diff","--name-status",base,head).decode().splitlines()==[
+              "A\t.github/workflows/ai1-hle-backing-prepared.yml",
+              "A\ttools/backing_hle_facade.rs",
+              "A\ttools/prepare_backing_hle_facade.py",
+              "A\ttools/prepare_backing_hle_mapping.py"]
+          assert git(accepted,"rev-parse","HEAD").decode().strip()=="b92a90e322dfb78115fc1c98f2d545e220681d38"
+          pins = [
+              (accepted,"transport_typed_backing_source.py","375310caa202122e8992a3609fd6968996375fdc"),
+              (accepted,"prepare_typed_backing_native.py","f09e4330e1bae1567033aaab2619ac672101d7f4"),
+              (candidate,"backing_hle_facade.rs","b781d7f8bbef681662d947a3f494c7266d5c1f95"),
+              (candidate,"prepare_backing_hle_facade.py","aef59088dc4b490fa6ee351c9ef1f702384ce74a"),
+              (candidate,"prepare_backing_hle_mapping.py","90d6d2aacf7eafd5e532997b4125d98423b12c05")]
+          for root,name,pin in pins:
+              assert git(root,"rev-parse","HEAD:tools/"+name).decode().strip()==pin
+              b=git(root,"cat-file","blob",pin)
+              assert hashlib.sha1(b"blob "+str(len(b)).encode()+b"\0"+b).hexdigest()==pin
+              (scratch/name).write_bytes(b)
+              if name.endswith(".py"):
+                  compile(b,name,"exec")
+              print(f"raw_helper={name} blob={pin} bytes={len(b)}",flush=True)
+          bundle=w/"incoming"/"source.json"
+          assert set(bundle.parent.iterdir())=={bundle}
+          data=bundle.read_bytes()
+          payload="8399293647b426e0b9ba5d1141988004fadca6b903cff557cb8412e658208c0f"
+          assert len(data)==7798752 and hashlib.sha256(data).hexdigest()==payload
+          src=scratch/"source"
+          bridge=scratch/"prepare_typed_backing_native.py"
+          api=runpy.run_path(str(bridge))
+          def run(*args):
+              subprocess.run([sys.executable,"-I","-B",*map(str,args)],check=True,timeout=180,cwd=scratch)
+          run(scratch/"transport_typed_backing_source.py","unpack",bundle,src,"--expected-sha256",payload)
+          before=api["inventory"](src)
+          assert len(before)==194 and api["digest"](before)=="d6c8b1bf8d0ece59f3d57bbfcef97721915349dd8c4ba5bb831335df88a52824"
+          facade=[scratch/"prepare_backing_hle_facade.py",src,scratch/"backing_hle_facade.rs",bridge]
+          mapping=[scratch/"prepare_backing_hle_mapping.py",src,bridge]
+          run(*facade)
+          assert api["inventory"](src)==before
+          run(*facade,"--apply")
+          mid=api["inventory"](src)
+          assert len(mid)==194 and api["digest"](mid)=="c47765192aacc4e507229609664b39ee4894ef0f92d755ec4330cd9ac21e0a5a"
+          run(*mapping)
+          assert api["inventory"](src)==mid
+          run(*mapping,"--apply")
+          after=api["inventory"](src)
+          assert len(after)==194 and api["digest"](after)=="27468ea3f3caddee336b4aac7f48c3e52f9b3758e26d3dec8770dcfec3bc2ea4"
+          assert set(before)==set(after)
+          changed={n for n in before if before[n]!=after[n]}
+          assert changed=={"crates/victory-gpu/src/backing_retirement.rs","crates/victory-gpu/src/lib.rs","crates/victory-gpu/src/watch.rs","crates/victory-hle/src/modules/xmem.rs"}
+          for n,row in sorted(after.items()):
+              print("hle_prepared_leaf="+json.dumps([n,*row],separators=(",",":")))
+          print(f"hle_registration={head} entries=194 changed=4 inventory={api['digest'](after)}")
+          print("HLE_COMBINED_SOURCE_PREPARED_ONLY; no compiler or gameplay proof")
+          '@ | python -I -B -
+          if ($LASTEXITCODE -ne 0) { throw 'combined preparation failed' }
+      - name: Install native toolchain only on exact activation
+        if: github.event.action == 'labeled' && github.event.label.name == format('hl-ok-{0}', github.event.pull_request.head.sha)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustup toolchain install $env:TOOLCHAIN --profile minimal --no-self-update
+          if ($LASTEXITCODE -ne 0) { throw 'toolchain installation failed' }
+          rustup target add --toolchain $env:TOOLCHAIN x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw 'target installation failed' }
+      - name: Compile integrated HLE and run existing exact mapping fixture
+        if: github.event.action == 'labeled' && github.event.label.name == format('hl-ok-{0}', github.event.pull_request.head.sha)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          @'
+          import hashlib,json,os,re,runpy,subprocess
+          from pathlib import Path
+          scratch=Path(os.environ["RUNNER_TEMP"])/"hle-backing"
+          src=scratch/"source"
+          target=scratch/"build"
+          api=runpy.run_path(str(scratch/"prepare_typed_backing_native.py"))
+          expected="27468ea3f3caddee336b4aac7f48c3e52f9b3758e26d3dec8770dcfec3bc2ea4"
+          def verify():
+              rows=api["inventory"](src)
+              assert len(rows)==194 and api["digest"](rows)==expected
+          env={k:v for k,v in os.environ.items() if not k.upper().startswith("VICTORY_") and k.upper() not in {"RUSTFLAGS","CARGO_ENCODED_RUSTFLAGS","RUSTC","RUSTC_WRAPPER","RUSTC_WORKSPACE_WRAPPER","CARGO_TARGET_DIR","RUSTUP_TOOLCHAIN"}}
+          tc="+1.98.1-x86_64-pc-windows-msvc"
+          def run(args,timeout):
+              p=subprocess.run(list(map(str,args)),cwd=src,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=timeout)
+              out=p.stdout.decode("utf-8","replace")
+              print(p.stderr.decode("utf-8","replace")[-24000:],flush=True)
+              if p.returncode:
+                  print(out[-24000:],flush=True)
+                  raise RuntimeError(f"child failed: {p.returncode}")
+              return out
+          verify()
+          rust=run(["rustc",tc,"-vV"],30)
+          cargo=run(["cargo",tc,"--version"],30)
+          assert "release: 1.98.1" in rust.splitlines() and "host: x86_64-pc-windows-msvc" in rust.splitlines() and cargo.startswith("cargo 1.98.1 ")
+          print(rust+cargo,flush=True)
+          command=["cargo",tc,"test","--locked","-p","victory-hle","--lib","--target","x86_64-pc-windows-msvc","--target-dir",target,"--no-run","--message-format=json"]
+          print("hle_build_command="+json.dumps(list(map(str,command))),flush=True)
+          events=[json.loads(x) for x in run(command,1200).splitlines()]
+          candidates=[Path(x["executable"]) for x in events if x.get("reason")=="compiler-artifact" and x.get("target",{}).get("name")=="victory_hle" and x.get("target",{}).get("kind")==["lib"] and x.get("profile",{}).get("test") is True and x.get("executable")]
+          assert len(candidates)==1
+          exe=candidates[0]
+          assert exe.parent==target/"x86_64-pc-windows-msvc"/"debug"/"deps" and re.fullmatch(r"victory_hle-[a-f0-9]+\.exe",exe.name)
+          b=api["read"](exe)
+          sha=hashlib.sha256(b).hexdigest()
+          print(f"hle_executable={exe.name} profile=debug bytes={len(b)} sha256={sha}",flush=True)
+          verify()
+          name="modules::xmem::tests::physical_pages_map_alias_and_unmap"
+          listing=run([exe,"--list"],60)
+          names=[line[:-6] for line in listing.splitlines() if line.endswith(": test")]
+          assert len(names)==len(set(names)) and name in names
+          ignored=run([exe,"--list","--ignored"],60)
+          assert name+": test" not in ignored.splitlines()
+          print(f"hle_discovery={len(names)} exact={name}",flush=True)
+          assert hashlib.sha256(api["read"](exe)).hexdigest()==sha
+          out=run([exe,"--exact","--test-threads=1",name],120)
+          print(out,flush=True)
+          lines=out.splitlines()
+          assert lines.count("running 1 test")==1 and lines.count(f"test {name} ... ok")==1
+          summaries=[x for x in lines if x.startswith("test result:")]
+          assert len(summaries)==1 and re.fullmatch(rf"test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; {len(names)-1} filtered out; finished in [0-9.]+s",summaries[0])
+          assert hashlib.sha256(api["read"](exe)).hexdigest()==sha
+          verify()
+          print("hle_case="+json.dumps({"name":name,"sha256":sha,"profile":"debug","summary":summaries[0],"exit":0}))
+          print("HLE_DEFAULT_DISABLED_NATIVE_ONLY; no enabled observer or gameplay proof")
+          '@ | python -I -B -
+          if ($LASTEXITCODE -ne 0) { throw 'HLE native validation failed' }
