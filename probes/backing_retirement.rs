@@ -199,12 +199,12 @@ mod tests {
 
     #[test]
     fn wrong_domain_rejected_before_mutation() {
-        let mut a = Domain::<u8>::new(true, limits(), 1);
-        let mut b = Domain::<u8>::new(true, limits(), 1);
+        let mut a = Domain::<u8>::new(true, limits(), 2);
+        let mut b = Domain::<u8>::new(true, limits(), 2);
         let pa = a.pool();
         let pb = b.pool();
-        let mut ba = pa.begin(1);
-        let mut bb = pb.begin(1);
+        let mut ba = pa.begin(2);
+        let mut bb = pb.begin(2);
         let oa = Arc::new(1u8);
         let ob = Arc::new(2u8);
         insert(&mut a, &mut ba, 100, &oa);
@@ -218,6 +218,14 @@ mod tests {
         let ac = Arc::strong_count(&oa);
         let bc = Arc::strong_count(&ob);
         assert_eq!((ac, bc), (4, 4));
+
+        // Keep one spare normal slot: otherwise remove could reject via
+        // uncertain's guard even if its own domain check were absent.
+        for batch in [&ba, &bb] {
+            assert_eq!(batch.normal.len(), 1);
+            assert_eq!(batch.credit.slots, 2);
+            assert!(batch.normal.len() < batch.credit.slots);
+        }
 
         // Nonempty receivers and live plans detect epoch changes and
         // accidental owner/credit/retirement mutations on each entry.
@@ -248,10 +256,11 @@ mod tests {
                 assert_eq!(batch.normal.len(), 1);
                 assert_eq!(batch.normal[0].len(), 1);
                 assert!(batch.emergency.is_none());
-                assert_eq!(batch.credit.slots, 1);
+                assert_eq!(batch.credit.slots, 2);
+                assert!(batch.normal.len() < batch.credit.slots);
             }
-            assert_eq!(pa.0.reserved.load(Ordering::Acquire), 1);
-            assert_eq!(pb.0.reserved.load(Ordering::Acquire), 1);
+            assert_eq!(pa.0.reserved.load(Ordering::Acquire), 2);
+            assert_eq!(pb.0.reserved.load(Ordering::Acquire), 2);
         }
 
         // Positive control: a correct receiver may invalidate A, not B.
