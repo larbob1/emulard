@@ -1,0 +1,132 @@
+name: AI1 isolated delivery terminal gate
+
+# Review proposal: no native job on opened, synchronized, pushed, or reopened PRs.
+# An authorized reviewer must approve the exact head, then apply b-ok-<40 hex SHA>.
+on:
+  pull_request:
+    types: [labeled]
+    branches: [dev/performance-phase6]
+
+permissions:
+  contents: read
+
+jobs:
+  delivery-terminal-native:
+    if: >-
+      github.event.pull_request.number == 154 &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'dev/performance-phase6-ai1-b-build-review-7242140163' &&
+      github.event.label.name == format('b-ok-{0}', github.event.pull_request.head.sha)
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+      BASE_PIN: 08472987ffee011796d48d7c90114439a6a68908
+      FIXTURE_PIN: ba754cae4478275ffc6e1450aba5586f66bef9e3
+      PARENT_PIN: db8a5ce6c2b283b7c3cc4ba5530924ab5b0ad640
+      TOOLCHAIN: 1.98.1-x86_64-pc-windows-msvc
+      TARGET: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+          clean: true
+      - name: Verify exact candidate and full pin history
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:EXPECTED_HEAD -cnotmatch '^[0-9a-f]{40}$') { throw 'invalid head' }
+          $actual = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $actual -cne $env:EXPECTED_HEAD) { throw 'checkout mismatch' }
+          foreach ($pin in @($env:BASE_PIN, $env:FIXTURE_PIN, $env:PARENT_PIN)) {
+            git cat-file -e "$pin^{commit}"
+            if ($LASTEXITCODE -ne 0) { throw "missing commit $pin" }
+          }
+          $status = @(git status --porcelain --untracked-files=all)
+          if ($LASTEXITCODE -ne 0 -or $status.Count -ne 0) { throw 'dirty checkout' }
+          Write-Output "candidate_head=$actual"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Establish fresh title-free build homes
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $scratch = Join-Path $env:RUNNER_TEMP ("ai1-b-" + [guid]::NewGuid().ToString('N'))
+          if (Test-Path -LiteralPath $scratch) { throw 'scratch already exists' }
+          New-Item -ItemType Directory -Path $scratch | Out-Null
+          $homePaths = @{
+            CARGO_HOME = Join-Path $scratch 'cargo-home'
+            RUSTUP_HOME = Join-Path $scratch 'rustup-home'
+            TEMP = Join-Path $scratch 'temp'
+          }
+          foreach ($entry in $homePaths.GetEnumerator()) {
+            if (Test-Path -LiteralPath $entry.Value) { throw 'home already exists' }
+            New-Item -ItemType Directory -Path $entry.Value | Out-Null
+            Add-Content -Path $env:GITHUB_ENV -Value "$($entry.Key)=$($entry.Value)" -Encoding utf8
+          }
+          Add-Content -Path $env:GITHUB_ENV -Value "TMP=$($homePaths.TEMP)" -Encoding utf8
+          Add-Content -Path $env:GITHUB_ENV -Value "B_GATE_LOG=$(Join-Path $scratch 'gate.log')" -Encoding utf8
+          # Cargo searches ancestors of its current working directory for config.
+          # The runtime is created under this new TEMP; deny ambient configs above it.
+          $ancestor = Get-Item -LiteralPath $homePaths.TEMP
+          while ($null -ne $ancestor) {
+            if (($ancestor.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+              throw "reparse ancestor $($ancestor.FullName)"
+            }
+            foreach ($cfg in @('.cargo/config', '.cargo/config.toml')) {
+              if (Test-Path -LiteralPath (Join-Path $ancestor.FullName $cfg)) {
+                throw "ambient Cargo config $($ancestor.FullName)/$cfg"
+              }
+            }
+            $ancestor = $ancestor.Parent
+          }
+          Write-Output 'fresh Cargo/Rustup/temp homes established'
+      - name: Install and verify exact Rust toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Do not inherit Cargo/Rustup build overrides from the hosted image.
+          foreach ($entry in @(Get-ChildItem Env:)) {
+            if ($entry.Name -match '^(CARGO_|RUSTUP_|RUSTC|RUSTFLAGS)' -and
+                $entry.Name -notin @('CARGO_HOME','RUSTUP_HOME')) {
+              Remove-Item -LiteralPath "Env:$($entry.Name)"
+            }
+          }
+          rustup toolchain install $env:TOOLCHAIN --profile minimal --no-self-update
+          if ($LASTEXITCODE -ne 0) { throw 'toolchain install failed' }
+          rustup target add --toolchain $env:TOOLCHAIN $env:TARGET
+          if ($LASTEXITCODE -ne 0) { throw 'target install failed' }
+          rustup run $env:TOOLCHAIN rustc -vV
+          if ($LASTEXITCODE -ne 0) { throw 'rustc identity failed' }
+          rustup run $env:TOOLCHAIN cargo --version
+          if ($LASTEXITCODE -ne 0) { throw 'Cargo identity failed' }
+          foreach ($cfg in @('config','config.toml')) {
+            if (Test-Path -LiteralPath (Join-Path $env:CARGO_HOME $cfg)) { throw 'unexpected Cargo home config' }
+          }
+      - name: Check exact Python and source syntax
+        shell: pwsh
+        run: |
+          python -B -c "import sys; assert sys.version_info[:2] == (3, 12), sys.version; from pathlib import Path; files = ['tools/run_delivery_terminal.py','tools/validate_ai1_delivery_terminal_native.py','tools/prepare_ai6_delivery_terminal_preview.py','tools/prepare_ai6_delivery_terminal_native.py']; [compile(Path(p).read_bytes(),p,'exec') for p in files]; print(sys.version)"
+          if ($LASTEXITCODE -ne 0) { throw 'Python or syntax check failed' }
+      - name: Run exact isolated B gate and retain failure output
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          python -B tools/validate_ai1_delivery_terminal_native.py --expected-head $env:EXPECTED_HEAD 2>&1 |
+            Tee-Object -FilePath $env:B_GATE_LOG
+          $exitCode = $LASTEXITCODE
+          if ($exitCode -ne 0) { throw "isolated B gate failed: exit $exitCode" }
+          $markers = @(Select-String -LiteralPath $env:B_GATE_LOG -Pattern '^gate_complete profiles=2 cases=4 scope=isolated-terminal-fixture$')
+          if ($markers.Count -ne 1) { throw 'missing or duplicate final gate receipt' }
+      - name: Retain title-free gate log
+        if: always() && env.B_GATE_LOG != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: isolated-b-gate-log
+          path: ${{ env.B_GATE_LOG }}
+          if-no-files-found: ignore
+          retention-days: 14
