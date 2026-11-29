@@ -1,0 +1,127 @@
+name: AI1 backing retirement standalone
+# Review-only registration; label exact reviewed workflow head to activate.
+on:
+  pull_request:
+    types: [labeled]
+    branches: [dev/performance-phase6]
+permissions:
+  contents: read
+jobs:
+  standalone:
+    if: >-
+      github.repository == 'larbob1/emulard' &&
+      github.event.pull_request.number == 164 &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'dev/performance-phase6-ai1-retirement-receiver-7261725905' &&
+      github.event.label.name == format('br-ok-{0}', github.event.pull_request.head.sha)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+      EVENT_BASE: ${{ github.event.pull_request.base.sha }}
+      BASE_PIN: 08472987ffee011796d48d7c90114439a6a68908
+      FIXTURE_PIN: 668d774455784fb2dff20022f98c75166e789c96
+      MODEL_BLOB: 4de0938828ac1514edb15bfe9c72e71e199f7072
+      RECEIVER_BLOB: 87a616bbd5886f6fed29148d4a81ee85302b7f37
+      TOOLCHAIN: 1.98.1-x86_64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify immutable reviewed fixtures and isolated scope
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          test "$EVENT_BASE" = "$BASE_PIN"
+          test "$(git rev-parse refs/remotes/origin/dev/performance-phase6)" = "$BASE_PIN"
+          test "$(git merge-base "$BASE_PIN" HEAD)" = "$BASE_PIN"
+          test "$(git rev-parse HEAD^)" = "$FIXTURE_PIN"
+          test "$(git rev-parse "$FIXTURE_PIN:probes/backing_identity.rs")" = "$MODEL_BLOB"
+          test "$(git rev-parse "$FIXTURE_PIN:probes/backing_retirement.rs")" = "$RECEIVER_BLOB"
+          test "$(git hash-object probes/backing_identity.rs)" = "$MODEL_BLOB"
+          test "$(git hash-object probes/backing_retirement.rs)" = "$RECEIVER_BLOB"
+          test "$(git diff --name-status "$FIXTURE_PIN" HEAD)" = "$(printf 'A\t.github/workflows/ai1-backing-retirement-standalone.yml')"
+          test "$(git diff --name-status "$BASE_PIN" HEAD)" = "$(printf 'A\t.github/workflows/ai1-backing-retirement-standalone.yml\nA\tprobes/backing_identity.rs\nA\tprobes/backing_retirement.rs')"
+          test -z "$(git status --porcelain)"
+          printf 'head=%s\nbase=%s\nfixture=%s\nmodel_blob=%s\nreceiver_blob=%s\n' "$EXPECTED_HEAD" "$BASE_PIN" "$FIXTURE_PIN" "$MODEL_BLOB" "$RECEIVER_BLOB"
+      - name: Install pinned compiler and run exact nested roster
+        shell: bash
+        run: |
+          set -euo pipefail
+          scratch="$(mktemp -d "$RUNNER_TEMP/backing-retirement.XXXXXXXX")"
+          export SCRATCH="$scratch"
+          export RUSTUP_HOME="$scratch/rustup" CARGO_HOME="$scratch/cargo"
+          unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS RUSTC RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER
+          rustup toolchain install "$TOOLCHAIN" --profile minimal --no-self-update
+          rustup run "$TOOLCHAIN" rustc -Vv > "$scratch/compiler.txt"
+          cat "$scratch/compiler.txt"
+          grep -Fx 'release: 1.98.1' "$scratch/compiler.txt"
+          grep -Fx 'host: x86_64-unknown-linux-gnu' "$scratch/compiler.txt"
+          rustup run "$TOOLCHAIN" rustc --edition 2021 --test probes/backing_retirement.rs -o "$scratch/backing_retirement"
+          sha256sum "$scratch/backing_retirement"
+          capture() {
+            local name="$1" status=0
+            shift
+            "$@" > "$scratch/$name.txt" 2> "$scratch/$name.err" || status=$?
+            cat "$scratch/$name.txt"
+            cat "$scratch/$name.err" >&2
+            if [ "$status" -ne 0 ]; then exit "$status"; fi
+          }
+          capture list "$scratch/backing_retirement" --list --format terse
+          capture run "$scratch/backing_retirement" --test-threads=1 --format pretty
+          python3 -I - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+          from collections import Counter
+
+          model = [
+              "disabled_never_retains_owner",
+              "true_extent_and_overflow_fail_closed",
+              "coalesces_contiguous_same_owner_only",
+              "aliases_preserve_va_order",
+              "zero_hole_and_overflow_never_resolve",
+              "refusal_invalidates_but_keeps_exact_view",
+              "partial_success_then_uncertainty_detaches",
+              "epoch_exhaustion_never_wraps",
+              "view_capacity_and_inconsistent_extent_are_sticky",
+              "read_budgets_bound_work_and_outstanding_plans",
+              "retirement_and_plan_pin_independently",
+              "distinct_mirror_tokens_and_invalid_remove",
+              "overlapping_virtual_insert_fails_closed",
+          ]
+          receiver = [
+              "overlapping_reservations_and_sticky_emergency",
+              "attempt_refusal_and_insert_mismatch_use_emergency_without_normal_slots",
+              "wrong_domain_rejected_before_mutation",
+              "lexical_unwind_releases_guard_then_owner_then_credit",
+          ]
+
+          def require(condition, message):
+              if not condition:
+                  raise SystemExit(message)
+
+          for filename, expected in [("backing_identity", model), ("backing_retirement", receiver)]:
+              source = Path("probes/" + filename + ".rs").read_text()
+              declared = re.findall(r"#\[test\]\s*fn (\w+)\(", source)
+              require(Counter(declared) == Counter(expected), filename + " source roster mismatch")
+          names = ["backing_identity::tests::" + n for n in model] + ["tests::" + n for n in receiver]
+          require(len(names) == len(set(names)) == 17, "expected roster not unique")
+          root = Path(os.environ["SCRATCH"])
+          rows = [line for line in (root / "list.txt").read_text().splitlines() if line.strip()]
+          if rows and rows[-1] == "17 tests, 0 benchmarks":
+              rows.pop()
+          require(Counter(rows) == Counter(n + ": test" for n in names), "list roster mismatch")
+
+          actual = [line for line in (root / "run.txt").read_text().splitlines() if line.strip()]
+          require(len(actual) == 19 and actual[0] == "running 17 tests", "run shape mismatch")
+          require(Counter(actual[1:-1]) == Counter("test " + n + " ... ok" for n in names),
+                  "actual named results mismatch")
+          require(re.fullmatch(
+              r"test result: ok\. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in [0-9]+\.[0-9]+s",
+              actual[-1]) is not None, "aggregate receipt mismatch")
+          print("verified exact standalone retirement receiver roster: 17/17; 0 failed/ignored/measured/filtered")
+          PY
