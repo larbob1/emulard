@@ -144,6 +144,18 @@ def run(base, fixtures, verifier, scratch, env):
                                 env=env, check=True, stdout=subprocess.PIPE)
         receipts.append(result.stdout)
         arms.append(inventory(target))
+    # Both builders have exited. Recheck the earlier snapshot, not just
+    # equality of two observations taken at different times.
+    require(file_row(verifier)[:2] == ("100644", VERIFIER), "verifier changed")
+    for i, name in enumerate(("first", "second")):
+        target = scratch / name
+        require(git_tree(target, env, UPSTREAM) == raw_trees[i],
+                f"final upstream tree changed: {name}")
+        result = subprocess.run([sys.executable, "-I", str(verifier),
+                                 str(base), str(target), str(fixtures)],
+                                env=env, check=True, stdout=subprocess.PIPE)
+        require(result.stdout == receipts[i], f"final six-pin receipt changed: {name}")
+        require(inventory(target) == arms[i], f"final prepared inventory changed: {name}")
     require(raw_trees[0] == raw_trees[1], "upstream tree mismatch")
     require(arms[0] == arms[1], "independent prepared inventories differ")
     require(receipts[0] == receipts[1], "six-pin receipts differ")
@@ -159,6 +171,12 @@ def run(base, fixtures, verifier, scratch, env):
     print(f"fixture_inventory={digest(frozen)} entries={len(frozen)}")
     print(f"raw_upstream_tree={digest(before)} entries={len(before)}")
     print(f"prepared_inventory={digest(arms[0])} entries={len(arms[0])}")
+    # The raw upstream tree is Git HEAD metadata, not an independently
+    # sampled pristine filesystem. These final matched leaf rows allow
+    # separate review of each prepared file, without asserting a whitelist.
+    for name, (mode, oid, sha256) in sorted(arms[0].items()):
+        print("prepared_leaf=" + json.dumps([name, mode, oid, sha256],
+                                            ensure_ascii=True, separators=(",", ":")))
     print("changed_paths=" + json.dumps(changed, ensure_ascii=True))
     print("MATCHED_LINUX_PREPARATION_ONLY; no adapter, native build or gameplay proof")
 
