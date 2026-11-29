@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import stat
+import shutil
 
 ROOT = Path(__file__).resolve().parent.parent
 BUILDER = "31bc201ad006b304542e8b03405c1a9090d76804"
@@ -508,7 +509,13 @@ CONFIG_KEYS = (
     "VICTORY_JOIN_MOST", "VICTORY_JOIN_LISTS", "VICTORY_XMEM_BACKING_DIR",
     "VICTORY_BACK_OWN_VIEW", "VICTORY_INPLACE", "VICTORY_DIRECT_WRITES",
     "VICTORY_PAGE_WRITES", "VICTORY_BACK_REHASH", "VICTORY_SNAPSHOT_CAP",
-    "VICTORY_DISK_RETRY", "VICTORY_DISK_TRACE", "VICTORY_REFRESH_ONCE",
+    "VICTORY_DISK_CORES", "VICTORY_DSTORAGE_RETRIES", "VICTORY_WALLS_TRACE",
+    "VICTORY_REFRESH_ONCE", "VICTORY_CARD_BUFFERS_MIN_MB",
+    "VICTORY_CARD_BUFFERS_MIN_KB", "VICTORY_CARD_BUFFERS_MB",
+    "VICTORY_CARD_ROOM_FOR_BUFFERS", "VICTORY_CARD_WINDOWS_MB",
+    "VICTORY_WINDOW_UPLOAD", "VICTORY_CARD_REHASH_RUNS",
+    "VICTORY_CARD_FETCH_INFLIGHT_MB", "VICTORY_KEEP_SNAPSHOTS_MB",
+    "VICTORY_CARD_HASH_LEN",
 )
 
 APP_PINS = {
@@ -806,6 +813,32 @@ def rust_command(kind, args):
     return ["rustup", "run", TOOLCHAIN, kind, *args]
 
 
+def parse_native(output, row):
+    n = len(row["names"])
+    header = f"running {n} " + ("test" if n == 1 else "tests")
+    expected = (rf"test result: ok\. {n} passed; 0 failed; 0 ignored; "
+                rf"0 measured; {row['filtered']} filtered out; finished in [0-9]+\.[0-9]{{2}}s")
+    state = 0
+    names = []
+    for line in output.splitlines():
+        probe = line.strip()
+        if re.match(r"^running\s+\d+\s+tests?\b", probe):
+            need(state == 0 and line == header, "unexpected native header")
+            state = 1
+        elif re.match(r"^test\s+result\s*:", probe):
+            need(state == 1 and re.fullmatch(expected, line) is not None
+                 and sorted(names) == row["names"], "native aggregate/order")
+            state = 2
+        elif re.match(r"^test\s+\S+\s+\.\.\.", probe):
+            m = re.fullmatch(r"test (\S+) \.\.\. ok", line)
+            need(state == 1 and m is not None, "native record/order")
+            names.append(m[1])
+            need(len(names) <= n and m[1] in row["names"]
+                 and len(set(names)) == len(names), "unexpected native name")
+    need(state == 2 and sorted(names) == row["names"], "incomplete native transcript")
+    return names
+
+
 def native_suite(root, target, row, env, arm, ordinal):
     local = dict(env, **row["env"])
     args = ["test", "--locked", "-p", row["pkg"], "--lib"]
@@ -820,23 +853,7 @@ def native_suite(root, target, row, env, arm, ordinal):
     output = result.stdout.decode("utf-8", "backslashreplace")
     print(output, end="", flush=True)
     result.check_returncode()
-    lines = output.splitlines()
-    records = [x for x in lines if re.match(r"^test \S+ \.\.\.", x)]
-    names = []
-    for line in records:
-        m = re.fullmatch(r"test (\S+) \.\.\. ok", line)
-        need(m is not None, "non-ok test record")
-        names.append(m[1])
-    need(sorted(names) == row["names"], "native roster mismatch")
-    summaries = [x for x in lines if x.startswith("test result:")]
-    n = len(row["names"])
-    expected = (rf"test result: ok\. {n} passed; 0 failed; 0 ignored; "
-                rf"0 measured; {row['filtered']} filtered out; finished in [0-9]+\.[0-9]{{2}}s")
-    need(len(summaries) == 1 and re.fullmatch(expected, summaries[0]) is not None,
-         "native aggregate mismatch")
-    running = [x for x in lines if re.fullmatch(r"running \d+ tests?", x)]
-    need(running == [f"running {n} " + ("test" if n == 1 else "tests")],
-         "native running roster count")
+    names = parse_native(output, row)
     emit("native_suite_receipt", arm=arm, ordinal=ordinal, args=args,
          requested={k: local.get(k) for k in CONFIG_KEYS},
          names=sorted(names), filtered=row["filtered"], exit=0)
@@ -888,10 +905,24 @@ def select_binary_receipt(objects, package_id, spec, features):
     need(len(matches) == 1, "incomplete/duplicate binary roster")
     obj = matches[0]
     actual = obj["target"]
+    actual_features = obj.get("features")
+    actual_profile = obj.get("profile")
+    need(isinstance(actual_features, list)
+         and all(isinstance(f, str) for f in actual_features)
+         and sorted(actual_features) == features, "binary features")
+    # Cargo 797e8a9bc machine_message::ArtifactProfile and compiler/mod.rs:
+    # line-tables-only serializes as a string; diag inherits release.
+    need(isinstance(actual_profile, dict)
+         and set(actual_profile) == {"opt_level", "debuginfo", "debug_assertions",
+                                     "overflow_checks", "test"}
+         and actual_profile["opt_level"] == "3"
+         and actual_profile["debuginfo"] == "line-tables-only"
+         and all(actual_profile[k] is False for k in
+                 ("debug_assertions", "overflow_checks", "test")),
+         "binary Cargo profile")
     need(all(actual.get(k) == spec.get(k)
              for k in ("name", "kind", "crate_types", "src_path")) and
-         sorted(obj.get("features", [])) == features and
-         obj.get("fresh") is False and obj.get("profile", {}).get("test") is False and
+         obj.get("fresh") is False and
          isinstance(obj.get("executable"), str) and bool(obj["executable"]),
          "unexpected binary identity/feature/profile receipt")
     return obj
@@ -929,7 +960,8 @@ def build_profile(root, target, profile, env, arm, source_digest):
          (after.st_dev, after.st_ino, after.st_size) ==
          (info.st_dev, info.st_ino, info.st_size) and file_hash(path) == sha,
          "unstable binary bytes or identity")
-    artifact = {"name": EXPECTED_BIN, "path": str(path), "sha256": sha,
+    artifact = {"name": EXPECTED_BIN, "arm": arm, "profile": profile,
+                "source_digest": source_digest, "path": str(path), "sha256": sha,
                 "size": info.st_size, "identity": [info.st_dev, info.st_ino],
                 "features": features, "cargo_profile": obj["profile"]}
     emit("binary_receipt", arm=arm, profile=profile, args=args,
@@ -939,6 +971,55 @@ def build_profile(root, target, profile, env, arm, source_digest):
          effective_gameplay="not observed", configured_workers="not observed",
          started_workers="not observed")
     return [artifact]
+
+
+def stage_manifest(work, artifacts, head, sources, env):
+    expected = [(arm, profile) for arm in ("000", "111")
+                for profile in ("release", "diag")]
+    need([(a["arm"], a["profile"]) for a in artifacts] == expected,
+         "final artifact roster/order")
+    stage = work / "retained"
+    stage.mkdir()
+    records = []
+    for artifact in artifacts:
+        arm, profile = artifact["arm"], artifact["profile"]
+        need(artifact["source_digest"] == sources[arm], "final source binding")
+        rel = f"{arm}/{profile}/victory.exe"
+        dest = stage / rel
+        dest.parent.mkdir(parents=True)
+        source, info = raw_child(work, artifact["path"])
+        need([info.st_dev, info.st_ino] == artifact["identity"]
+             and info.st_size == artifact["size"]
+             and file_hash(source) == artifact["sha256"], "prestage artifact drift")
+        with source.open("rb") as src, dest.open("xb") as dst:
+            shutil.copyfileobj(src, dst, 1024 * 1024)
+        staged, statinfo = raw_child(stage, str(dest))
+        need(statinfo.st_size == artifact["size"]
+             and file_hash(staged) == artifact["sha256"], "staged bytes mismatch")
+        records.append({"path": rel, "arm": arm, "profile": profile,
+                        "source_digest": sources[arm], "sha256": artifact["sha256"],
+                        "size": artifact["size"], "features": artifact["features"],
+                        "cargo_profile": artifact["cargo_profile"]})
+    for row in records:
+        staged, info = raw_child(stage, str(stage / row["path"]))
+        need(info.st_size == row["size"] and file_hash(staged) == row["sha256"],
+             "final staged drift")
+    manifest = {"schema": 1, "head": head, "base": BASE, "upstream": UPSTREAM,
+                "target": TARGET, "toolchain": TOOLCHAIN, "sources": sources,
+                "requested": {k: env.get(k) for k in CONFIG_KEYS},
+                "effective_gameplay": "not observed", "rollback": "separate-unverified",
+                "artifacts": records, "scope": "scratch-not-gameplay-freeze"}
+    payload = (json.dumps(manifest, sort_keys=True, ensure_ascii=True, indent=2) + "\n").encode()
+    path = stage / "manifest.json"
+    with path.open("xb") as handle:
+        handle.write(payload)
+    need(path.read_bytes() == payload, "manifest readback")
+    inv = full_inventory(stage)
+    need({k for k,v in inv.items() if v[0] == "file"} ==
+         {"manifest.json", *(r["path"] for r in records)}, "staged file roster")
+    emit("retained_manifest", sha256=hashlib.sha256(payload).hexdigest(),
+         size=len(payload), records=records)
+    return hashlib.sha256(payload).hexdigest()
 
 
 def main():
@@ -1022,8 +1103,12 @@ def main():
     need(full_inventory(control) == source0 and full_inventory(candidate) == source1,
          "final source drift")
     verify_inputs(a.expected_head, scope["lf"])
+    manifest = stage_manifest(work, artifacts, a.expected_head,
+                              {"000": digest(source0), "111": digest(source1)}, env)
+    need(full_inventory(control) == source0 and full_inventory(candidate) == source1,
+         "source changed during artifact staging")
     emit("matched_rehearsal_complete", arms=2, suites=54, named_passes=118,
-         builds=4, scope="scratch-not-gameplay-freeze")
+         builds=4, manifest_sha256=manifest, scope="scratch-not-gameplay-freeze")
 
 
 if __name__ == "__main__":
