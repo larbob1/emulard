@@ -987,14 +987,23 @@ def cargo_output(target, profile, value):
             "mtime_ns": info.st_mtime_ns, "sha256": sha}
 
 
+def check_open_cargo(info, before):
+    # CPython on Windows adds executable permission bits to path stat
+    # based on .exe suffix; fstat has no filename. Compare the type and
+    # identity metadata, not those synthetic permissions.
+    need(stat.S_ISREG(info.st_mode)
+         and [info.st_dev, info.st_ino] == before["identity"]
+         and info.st_size == before["size"] and info.st_nlink == before["nlink"]
+         and info.st_mtime_ns == before["mtime_ns"], "opened Cargo source identity mismatch")
+
+
 def copy_cargo_output(target, profile, value, dest):
     before = cargo_output(target, profile, value)
     ordinary(dest.parent, True)
     with Path(before["path"]).open("rb") as src, dest.open("xb") as dst:
-        need(output_signature(os.fstat(src.fileno())) ==
-             output_signature(cargo_output_stat(Path(before["path"]))),
-             "opened Cargo source identity mismatch")
+        check_open_cargo(os.fstat(src.fileno()), before)
         shutil.copyfileobj(src, dst, 1024 * 1024)
+        check_open_cargo(os.fstat(src.fileno()), before)
     after = cargo_output(target, profile, value)
     need(after == before, "Cargo source changed during copy")
     copied, info = raw_child(dest.parent, str(dest))
