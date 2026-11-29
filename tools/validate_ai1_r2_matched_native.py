@@ -78,6 +78,7 @@ BASE = "08472987ffee011796d48d7c90114439a6a68908"
 TARGET = "x86_64-pc-windows-msvc"
 TOOLCHAIN = "1.98.1-" + TARGET
 SELF = "tools/validate_ai1_r2_matched_native.py"
+WORKFLOW = ".github/workflows/ai1-r2-matched-native.yml"
 INPUT_PINS = {
     "patches/belobug-integer-blend-fxceless.patch": "7b67c97dca511497d514be8e0f9476adac2782b6",
     "patches/wine-disk-backed-memory.patch": "4d31f3ac0d671a87e3618ef8d05ee24476e88212",
@@ -682,7 +683,8 @@ def verify_inputs(expected_head, lf):
     checked_git_config(ROOT)
     changes = git(ROOT, "diff", "--name-status", "--no-renames", BASE, expected_head)
     need(sorted(changes.decode().splitlines()) ==
-         sorted(["A\t" + R2_PATCH, "A\t" + SELF]), "candidate additive scope")
+         sorted(["A\t" + R2_PATCH, "A\t" + SELF, "A\t" + WORKFLOW]),
+         "candidate additive scope")
     need(git(ROOT, "status", "--porcelain", "--untracked-files=all") == b"",
          "dirty candidate checkout")
     for path, pin in {**INPUT_PINS, R2_PATCH: R2_BLOB}.items():
@@ -829,7 +831,7 @@ def parse_native(output, row):
             need(state == 1 and re.fullmatch(expected, line) is not None
                  and sorted(names) == row["names"], "native aggregate/order")
             state = 2
-        elif re.match(r"^test\s+\S+\s+\.\.\.", probe):
+        elif re.match(r"^test\s+\S+\s*\.{2,}", probe):
             m = re.fullmatch(r"test (\S+) \.\.\. ok", line)
             need(state == 1 and m is not None, "native record/order")
             names.append(m[1])
@@ -1007,7 +1009,8 @@ def stage_manifest(work, artifacts, head, sources, env):
     manifest = {"schema": 1, "head": head, "base": BASE, "upstream": UPSTREAM,
                 "target": TARGET, "toolchain": TOOLCHAIN, "sources": sources,
                 "requested": {k: env.get(k) for k in CONFIG_KEYS},
-                "effective_gameplay": "not observed", "rollback": "separate-unverified",
+                "effective_gameplay": "not observed", "configured_workers": "not observed",
+                "started_workers": "not observed", "rollback": "separate-unverified",
                 "artifacts": records, "scope": "scratch-not-gameplay-freeze"}
     payload = (json.dumps(manifest, sort_keys=True, ensure_ascii=True, indent=2) + "\n").encode()
     path = stage / "manifest.json"
