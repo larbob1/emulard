@@ -1,0 +1,131 @@
+name: AI1 typed native registration preflight
+on:
+  pull_request:
+    types: [opened, synchronize]
+    branches: [dev/performance-phase6]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  preflight:
+    if: >-
+      github.repository == 'larbob1/emulard' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'dev/performance-phase6-ai1-typed-native-preflight-20261129' &&
+      github.event.pull_request.base.sha == '08472987ffee011796d48d7c90114439a6a68908'
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 46b3afa1030e1f7848d1b154743a8144e4198d6c
+          path: target
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          github-token: ${{ github.token }}
+          run-id: 46319571965
+          artifact-ids: 15333790150
+          merge-multiple: true
+          path: incoming
+      - name: Verify exact payload and registration; test predicates without compiling Rust
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          @'
+          import hashlib, json, os, runpy, subprocess
+          from pathlib import Path
+          root = Path(os.environ["GITHUB_WORKSPACE"])
+          target = root / "target"
+          incoming = root / "incoming"
+          bundle = incoming / "source.json"
+          assert set(incoming.iterdir()) == {bundle}
+          data = bundle.read_bytes()
+          assert len(data) == 7798752
+          assert hashlib.sha256(data).hexdigest() == "8399293647b426e0b9ba5d1141988004fadca6b903cff557cb8412e658208c0f"
+          print("accepted_payload=PASS bytes=7798752")
+          def git(*args):
+              return subprocess.check_output(["git","-C",str(target),*args])
+          assert git("rev-parse","HEAD").decode().strip() == "46b3afa1030e1f7848d1b154743a8144e4198d6c"
+          scratch = Path(os.environ["RUNNER_TEMP"]) / "native-preflight"
+          scratch.mkdir(exist_ok=False)
+          def raw(path,pin):
+              assert git("rev-parse","HEAD:"+path).decode().strip() == pin
+              b = git("cat-file","blob",pin)
+              assert hashlib.sha1(b"blob "+str(len(b)).encode()+b"\0"+b).hexdigest() == pin
+              return b
+          workflow = raw(".github/workflows/ai1-typed-backing-native.yml","c341f1a48cfdcb58c21c9a2f361250fdacc830d3")
+          runner = raw("tools/run_typed_backing_native.py","5aa07f46d95c957908d98fb9a842056663221d28")
+          compile(runner,"runner.py","exec")
+          ns = {"__name__":"preflight_only"}
+          exec(compile(runner,"runner.py","exec"),ns)
+          lines = workflow.decode("utf-8").splitlines(keepends=True)
+          starts = [i for i,x in enumerate(lines) if x == "        shell: pwsh\n"]
+          assert len(starts)==3
+          for n,i in enumerate(starts,1):
+              assert lines[i+1]=="        run: |\n"
+              j=i+2
+              block=[]
+              while j<len(lines) and lines[j].startswith("          "):
+                  block.append(lines[j][10:])
+                  j+=1
+              assert block and block[0]=="$ErrorActionPreference = 'Stop'\n"
+              if n==1:
+                  assert block.count("@'\n")==1 and block.count("'@ | python -I -B -\n")==1
+                  compile("".join(block[block.index("@'\n")+1:block.index("'@ | python -I -B -\n")]),"embedded.py","exec")
+              b="".join(block).encode()
+              (scratch / f"block-{n}.ps1").write_bytes(b)
+              print(f"parser_input={n} bytes={len(b)} sha256={hashlib.sha256(b).hexdigest()}")
+          deps=scratch / "deps"
+          exe=deps / "victory_gpu-abc123.exe"
+          event={"reason":"compiler-artifact","target":{"name":"victory_gpu","kind":["lib"]},"profile":{"test":True},"executable":str(exe)}
+          text=json.dumps(event)
+          assert ns["select_exe"](text,deps)==exe
+          name=ns["NAMES"][0]
+          good=f"running 1 test\ntest {name} ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.01s\n"
+          assert ns["validate_test"](good,name,5).startswith("test result: ok.")
+          assert ns["list_names"](name+": test\n\n1 test, 0 benchmarks\n")==[name]
+          negatives=[
+              (ns["select_exe"],(text+"\n"+text,deps)),
+              (ns["select_exe"],(json.dumps({**event,"executable":str(scratch/"victory_gpu-abc123.exe")}),deps)),
+              (ns["select_exe"],(json.dumps({**event,"profile":{"test":False}}),deps)),
+              (ns["validate_test"],(good.replace("1 passed","0 passed"),name,5)),
+              (ns["validate_test"],(good.replace("4 filtered","3 filtered"),name,5)),
+              (ns["validate_test"],(good.replace(name,"wrong"),name,5)),
+              (ns["validate_test"],(good+good,name,5)),
+          ]
+          for fn,args in negatives:
+              try:
+                  fn(*args)
+              except RuntimeError:
+                  pass
+              else:
+                  raise RuntimeError("negative control accepted")
+          print("runner_syntax=PASS embedded_python=PASS predicate_controls=10/10")
+          '@ | python -I -B -
+          if ($LASTEXITCODE -ne 0) { throw 'preflight failed' }
+      - name: Parse three pinned PowerShell blocks without execution
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tokens = $null
+          $errors = $null
+          $null = [System.Management.Automation.Language.Parser]::ParseInput('if (', [ref]$tokens, [ref]$errors)
+          if (@($errors).Count -lt 1) { throw 'negative syntax control unexpectedly accepted' }
+          Write-Output 'negative_parser_control=PASS'
+          $scratch = Join-Path $env:RUNNER_TEMP 'native-preflight'
+          foreach ($n in 1,2,3) {
+            $path = Join-Path $scratch ("block-" + $n + ".ps1")
+            $raw = [System.IO.File]::ReadAllBytes($path)
+            $script = [System.Text.UTF8Encoding]::new($false, $true).GetString($raw)
+            $sha = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+            $tokens = $null
+            $errors = $null
+            $ast = [System.Management.Automation.Language.Parser]::ParseInput($script, [ref]$tokens, [ref]$errors)
+            if ($null -eq $ast -or @($errors).Count -ne 0 -or @($tokens).Count -lt 2) { throw "parser failed $n" }
+            Write-Output ("parser_pass=" + $n + " bytes=" + $raw.Length + " sha256=" + $sha + " tokens=" + @($tokens).Count + " errors=0")
+          }
+          Write-Output 'TYPED_NATIVE_REGISTRATION_PREFLIGHT_ONLY; no Rust compilation or fixture execution'
