@@ -354,14 +354,45 @@ def diff_check(runtime):
     return p.stderr
 
 
+def require_warning_set(observed, expected, phase):
+    need(phase in ("native:apply", "final:diff"), "warning set phase not permitted")
+    need(observed == expected, "warning set differs from accepted core apply: " + phase)
+
+
+def warning_set_controls():
+    first, second = CORE_WARNING_PATHS[:2]
+    one, two = {first}, {first, second}
+    accepted = rejected = 0
+    for phase in ("native:apply", "final:diff"):
+        for observed, expected, valid in (
+            (set(), set(), True),
+            (one, one, True),
+            (two, two, True),
+            (set(), one, False),
+            (one, set(), False),
+            (one, two, False),
+            (two, one, False),
+            ({second}, one, False),
+        ):
+            try:
+                require_warning_set(observed, expected, phase)
+            except ValueError:
+                need(not valid, "unexpected warning set refusal")
+                rejected += 1
+            else:
+                need(valid, "unexpected warning set acceptance")
+                accepted += 1
+    need((accepted, rejected) == (6, 10), "warning set control totals")
+    print("warning_set_controls accepted=6 rejected=10; synthetic set policy", flush=True)
+
+
 def check_warnings(raw, runtime, core, identity, before, evidence, phase,
                    expected=None):
     need(phase in ("core:apply", "native:apply", "final:diff"),
          "warning phase not permitted")
     warned = core_warning_paths(raw)
     if phase != "core:apply":
-        need(expected is not None and warned == expected,
-             "later warning set not established by accepted core apply")
+        require_warning_set(warned, expected, phase)
     after = snap(core, runtime, identity)
     attrs = dict(zip(CORE_WARNING_PATHS, attr_lines(runtime, CORE_WARNING_PATHS), strict=True))
     for name in warned:
@@ -536,6 +567,7 @@ def prepare(runtime, core):
                              path + ":apply")
             core_warned = observed_warnings.copy()
         else:
+            require_warning_set(observed_warnings, core_warned, "native:apply")
             need(old.keys() == new.keys(), "native added unexpected path")
             require_receipts(applied, [["Applied native fixture: exact one-path inventory delta and inverse/reapply"]],
                              path + ":apply")
@@ -549,11 +581,11 @@ def prepare(runtime, core):
     final_evidence = warning_baseline(runtime, old)
     need(snap(core, runtime, identity) == old, "final warning baseline drift")
     final_stderr = diff_check(runtime)
+    final_warned = set()
     if final_stderr:
-        check_warnings(final_stderr, runtime, core, identity, old, final_evidence,
-                       "final:diff", core_warned)
-    else:
-        need(not core_warned, "final warning set disappeared")
+        final_warned = check_warnings(final_stderr, runtime, core, identity, old,
+                                      final_evidence, "final:diff", core_warned)
+    require_warning_set(final_warned, core_warned, "final:diff")
     need(snap(core, runtime, identity) == old and
          warning_baseline(runtime, old) == final_evidence,
          "source or attributes changed after preparation")
@@ -623,6 +655,7 @@ def main():
     verify_checkout(ns.expected_head)
     receipt_child_controls()
     warning_parser_controls()
+    warning_set_controls()
     sys.dont_write_bytecode = True
     import prepare_ai6_delivery_terminal_preview as core
     warning_replay_controls(core)
