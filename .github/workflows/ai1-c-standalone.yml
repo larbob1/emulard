@@ -1,0 +1,93 @@
+name: Gate C exact standalone receipts
+# Separate, title-free, no runtime build. Authorized reviewer applies c-ok-<exact head>.
+on:
+  pull_request:
+    types: [labeled]
+    branches: [dev/performance-phase6]
+permissions:
+  contents: read
+jobs:
+  c-standalone:
+    if: >-
+      github.event.pull_request.number == 158 &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'dev/performance-phase6-ai1-c-standalone-7259498926' &&
+      github.event.label.name == format('c-ok-{0}', github.event.pull_request.head.sha)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+      BASE: 08472987ffee011796d48d7c90114439a6a68908
+      SOURCE_REF: f6aed1a09eed07120f324a7d3443c3a9cddd8893
+      SOURCE_BLOB: f3f68b475981be9cb75efaf8ab00d1de74567726
+      DOC_BLOB: 52be966fefc98ea9ecc265de5ddb791afab787ea
+      TOOLCHAIN: 1.98.1-x86_64-unknown-linux-gnu
+      SOURCE: probes/ai2_c_recording_preview.rs
+      DOC: docs/ai2-c-recording-preview.md
+      WORKFLOW: .github/workflows/ai1-c-standalone.yml
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify exact candidate, frozen source and additive scope
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_HEAD" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$(git rev-parse HEAD)" == "$EXPECTED_HEAD" ]]
+          git cat-file -e "$BASE^{commit}"
+          git cat-file -e "$SOURCE_REF^{commit}"
+          [[ "$(git merge-base "$BASE" HEAD)" == "$BASE" ]]
+          git merge-base --is-ancestor "$SOURCE_REF" HEAD
+          diff -u <(printf 'A\t%s\n' "$SOURCE" "$DOC" "$WORKFLOW" | LC_ALL=C sort) <(git diff --name-status --no-renames "$BASE" HEAD | LC_ALL=C sort)
+          diff -u <(printf 'A\t%s\n' "$WORKFLOW") <(git diff --name-status --no-renames "$SOURCE_REF" HEAD)
+          for spec in "$SOURCE:$SOURCE_BLOB" "$DOC:$DOC_BLOB"; do
+            path="${spec%:*}"
+            pin="${spec##*:}"
+            [[ "$(git rev-parse "$SOURCE_REF:$path")" == "$pin" ]]
+            [[ "$(git rev-parse "HEAD:$path")" == "$pin" ]]
+            [[ "$(git hash-object --no-filters "$path")" == "$pin" ]]
+          done
+          [[ -z "$(git status --porcelain --untracked-files=all)" ]]
+          printf 'candidate_head=%s source_ref=%s source_blob=%s\n' "$EXPECTED_HEAD" "$SOURCE_REF" "$SOURCE_BLOB"
+      - name: Install exact standalone Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$TOOLCHAIN" --profile minimal --no-self-update
+          rustup run "$TOOLCHAIN" rustc --version --verbose
+          [[ "$(rustup run "$TOOLCHAIN" rustc --version)" == "rustc 1.98.1 "* ]]
+          [[ "$(rustup run "$TOOLCHAIN" rustc --version --verbose | grep '^host: ')" == "host: x86_64-unknown-linux-gnu" ]]
+      - name: Compile, enumerate and run exactly eight preview tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          scratch="$(mktemp -d "${RUNNER_TEMP}/emulard-c.XXXXXXXX")"
+          trap 'rm -rf -- "$scratch"' EXIT
+          rustup run "$TOOLCHAIN" rustc --edition=2024 --test "$SOURCE" -o "$scratch/c-tests"
+          cat > "$scratch/expected" <<'EOF'
+          tests::array_mip_single_row_and_overflow_boundaries
+          tests::duplicate_binding_copy_delivery_and_missing_delivery
+          tests::first_poison_capacity_and_terminal_refusal
+          tests::geometry_and_independent_ordered_row_oracle
+          tests::geometry_refusal_and_pending_are_retained
+          tests::missing_plan_and_wrong_occurrence_fail_closed
+          tests::refusal_controls
+          tests::separate_positions_and_repeated_geometry
+          EOF
+          "$scratch/c-tests" --list | tee "$scratch/list"
+          sed -n 's/: test$//p' "$scratch/list" | sort > "$scratch/discovered"
+          diff -u "$scratch/expected" "$scratch/discovered"
+          [[ "$(grep -Fxc '8 tests, 0 benchmarks' "$scratch/list")" == 1 ]]
+          "$scratch/c-tests" --test-threads=1 --nocapture | tee "$scratch/run"
+          sed -n 's/^test \(tests::[^ ]*\) \.\.\. ok$/\1/p' "$scratch/run" | sort > "$scratch/passed"
+          diff -u "$scratch/expected" "$scratch/passed"
+          [[ "$(grep -Ec '^test result: ok\. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;' "$scratch/run")" == 1 ]]
+          [[ "$(git hash-object --no-filters "$SOURCE")" == "$SOURCE_BLOB" ]]
+          [[ "$(git hash-object --no-filters "$DOC")" == "$DOC_BLOB" ]]
+          [[ "$(git rev-parse HEAD)" == "$EXPECTED_HEAD" ]]
+          [[ -z "$(git status --porcelain --untracked-files=all)" ]]
+          printf 'c_gate_complete tests=8 passed=8 failed=0 ignored=0 filtered=0 scope=caller-free-preview\n'
