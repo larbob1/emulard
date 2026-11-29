@@ -12,6 +12,7 @@ import runpy
 import sys
 
 BEFORE = "d6c8b1bf8d0ece59f3d57bbfcef97721915349dd8c4ba5bb831335df88a52824"
+AFTER = "c47765192aacc4e507229609664b39ee4894ef0f92d755ec4330cd9ac21e0a5a"
 BRIDGE = "f09e4330e1bae1567033aaab2619ac672101d7f4"
 SUFFIX = "b781d7f8bbef681662d947a3f494c7266d5c1f95"
 RECEIVER = "crates/victory-gpu/src/backing_retirement.rs"
@@ -76,6 +77,7 @@ def prepare(source, suffix, bridge, apply):
         expected[name] = api["row"](data)
         require(expected[name] != before[name], "empty change")
         print(f"facade_file={name} blob={expected[name][1]} sha256={expected[name][2]} bytes={len(data)}")
+    require(api["digest"](expected) == AFTER, "expected postimage identity")
     require(api["inventory"](source) == before and api["read"](suffix) == extra,
             "input changed before apply")
     if apply:
