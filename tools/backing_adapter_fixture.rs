@@ -29,17 +29,28 @@ mod typed_witness_fixture {
         let obs = MappingObserver::startup(true, limits(), 1).unwrap();
         let owner = Arc::new(7u8);
         seed(&obs, 100, &owner);
+        let other = Arc::new(8u8);
+        seed(&obs, 200, &other);
+        assert_eq!((Arc::strong_count(&owner), Arc::strong_count(&other)), (2, 2));
         let mut old = None;
-        let (resolved, occupied_rejected, still_current) = {
+        let mut other_plan = None;
+        let (resolved, occupied_rejected, still_current, other_resolved, other_current, counts_before, counts_after) = {
             let reader = title_memory_reading();
             let resolved = obs.resolve_into(&reader, 100, 4, &mut old);
             let rejected = !obs.resolve_into(&reader, 200, 4, &mut old);
             let current = old.as_ref().is_some_and(|p| obs.current(&reader, p));
-            (resolved, rejected, current)
+            let counts_before = (Arc::strong_count(&owner), Arc::strong_count(&other));
+            let other_resolved = obs.resolve_into(&reader, 200, 4, &mut other_plan);
+            let other_current = other_plan.as_ref().is_some_and(|p| obs.current(&reader, p));
+            let counts_after = (Arc::strong_count(&owner), Arc::strong_count(&other));
+            (resolved, rejected, current, other_resolved, other_current, counts_before, counts_after)
         };
-        assert!(resolved && occupied_rejected && still_current);
+        assert!(resolved && occupied_rejected && still_current && other_resolved && other_current);
+        assert_eq!(counts_before, (3, 2));
+        assert_eq!(counts_after, (3, 3));
         assert_eq!(old.as_ref().unwrap().0.extent_at(0), Some((0, 4, 4)));
-        assert_eq!(Arc::strong_count(&owner), 3);
+        drop(other_plan);
+        assert_eq!((Arc::strong_count(&owner), Arc::strong_count(&other)), (3, 2));
 
         let mut batch = obs.begin_outer(1);
         {
@@ -79,6 +90,16 @@ mod typed_witness_fixture {
         drop(fresh);
         assert_eq!(Arc::strong_count(&owner), 1);
         assert_eq!(obs.pool.0.reserved.load(Ordering::Acquire), 0);
+        let mut other_batch = obs.begin_outer(1);
+        {
+            let writer = title_memory_remapping();
+            obs.attempt(&writer, &mut other_batch).removed(200, 4);
+        }
+        assert_eq!(other_batch.0.normal.len(), 1);
+        assert_eq!(Arc::strong_count(&other), 2);
+        drop(other_batch);
+        assert_eq!(Arc::strong_count(&other), 1);
+        assert_eq!(obs.pool.0.reserved.load(Ordering::Acquire), 0);
     }
 
     #[test]
@@ -107,6 +128,8 @@ mod typed_witness_fixture {
         };
         assert!(ar && br);
         let (ac, bc) = (Arc::strong_count(&oa), Arc::strong_count(&ob));
+        assert_eq!((ac, bc), (3, 4));
+        assert_eq!(b.pool.0.reserved.load(Ordering::Acquire), 2);
         {
             let writer = title_memory_remapping();
             a.attempt(&writer, &mut foreign).refused();
@@ -117,14 +140,25 @@ mod typed_witness_fixture {
         assert_eq!(foreign.0.credit.slots, 2);
         assert!(foreign.0.emergency.is_none());
         assert_eq!((Arc::strong_count(&oa), Arc::strong_count(&ob)), (ac, bc));
+        assert_eq!(b.pool.0.reserved.load(Ordering::Acquire), 2);
+        assert!(a.domain.lock().unwrap().mirror.state() == State::Complete);
+        assert!(b.domain.lock().unwrap().mirror.state() == State::Complete);
         let mut rejected = None;
-        let (a_current, b_current, accepted) = {
+        let mut b_fresh = None;
+        let (a_current, b_current, accepted, b_resolved, b_fresh_current) = {
             let reader = title_memory_reading();
-            (a.current(&reader, ap.as_ref().unwrap()),
-             b.current(&reader, bp.as_ref().unwrap()),
-             a.resolve_into(&reader, 100, 4, &mut rejected))
+            let a_current = a.current(&reader, ap.as_ref().unwrap());
+            let b_current = b.current(&reader, bp.as_ref().unwrap());
+            let accepted = a.resolve_into(&reader, 100, 4, &mut rejected);
+            let b_resolved = b.resolve_into(&reader, 100, 4, &mut b_fresh);
+            let b_fresh_current = b_fresh.as_ref().is_some_and(|p| b.current(&reader, p));
+            (a_current, b_current, accepted, b_resolved, b_fresh_current)
         };
         assert!(!a_current && b_current && !accepted && rejected.is_none());
+        assert!(b_resolved && b_fresh_current);
+        assert_eq!(Arc::strong_count(&ob), bc + 1);
+        drop(b_fresh);
+        assert_eq!(Arc::strong_count(&ob), bc);
         let mut correct = a.begin_outer(1);
         assert_eq!(correct.0.credit.slots, 0);
         {
@@ -133,6 +167,9 @@ mod typed_witness_fixture {
             a.drain_revoked(&writer, &mut correct);
         }
         assert_eq!(correct.0.emergency.as_ref().unwrap().len(), 1);
+        assert!(a.domain.lock().unwrap().mirror.state() == State::Unknown);
+        assert!(b.domain.lock().unwrap().mirror.state() == State::Complete);
+        assert_eq!(b.pool.0.reserved.load(Ordering::Acquire), 2);
         assert_eq!(Arc::strong_count(&oa), ac);
         drop(correct);
         assert_eq!(Arc::strong_count(&oa), ac - 1);
