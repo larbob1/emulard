@@ -47,8 +47,9 @@ impl<T: ?Sized> MappingObserver<T> {
 
     // Nonallocating sticky revocation, including recovered mapping poison.
     // Existing plans remain owning but cannot be certified current.
-    // A subsequent correctly paired mutation detaches the index into its
-    // outer receiver; a reader cannot safely retire owning records.
+    // A subsequent correctly paired mutation or explicit writer-side drain
+    // detaches the index into its outer receiver. A reader cannot safely
+    // retire owning records; callers must arrange eventual guard-free drain.
     pub(crate) fn revoke(&self) {
         self.healthy.store(false, Ordering::Release);
     }
@@ -74,6 +75,22 @@ impl<T: ?Sized> MappingObserver<T> {
         }
         if apply(&mut domain, batch).is_err() || domain.mirror.state() != State::Complete {
             self.revoke();
+        }
+        // If revocation raced with apply, retire the newly retained index
+        // through the same correct, pre-reserved receiver (including zero
+        // normal credit). Unknown is sticky; uncertain is idempotent.
+        if !self.healthy.load(Ordering::Acquire) {
+            let _ = domain.uncertain(batch);
+        }
+    }
+
+    // Explicit cleanup seam for a revoked domain with no subsequent maps.
+    // No host work, new guards, reset, or owner destruction here. The caller
+    // must arrange a lawful eventual invocation and drop the outer batch
+    // after PHYSICAL/MAPPING release; this API does not schedule that work.
+    pub(crate) fn drain_revoked(&self, _witness: &Remapping, batch: &mut MappingBatch<T>) {
+        if !self.healthy.load(Ordering::Acquire) {
+            self.event(&mut batch.0, |_, _| Ok(()));
         }
     }
 
@@ -148,6 +165,12 @@ impl<T: ?Sized> MappingAttempt<'_, T> {
     // Only a proven no-topology-effect refusal; old tokens were invalidated.
     // Partial success, failed cleanup, or ambiguous return is NOT refusal.
     pub(crate) fn refused(mut self) {
+        // No new topology event. If revoke raced after attempt, detach
+        // through this same outer batch when observed. A later revoke
+        // still requires the eventual explicit drain protocol.
+        if !self.observer.healthy.load(Ordering::Acquire) {
+            self.observer.event(self.batch, |_, _| Ok(()));
+        }
         self.resolved = true;
     }
 }
