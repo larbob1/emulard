@@ -1,0 +1,108 @@
+name: AI1 paired backing adapter composition
+# Review-only registration; exact reviewed head label required for activation.
+on:
+  pull_request:
+    types: [labeled]
+    branches: [dev/performance-phase6]
+permissions:
+  contents: read
+jobs:
+  composition:
+    if: >-
+      github.repository == 'larbob1/emulard' &&
+      github.event.pull_request.number == 167 &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'dev/performance-phase6-ai1-backing-adapter-witness-20261129' &&
+      github.event.label.name == format('bc-ok-{0}', github.event.pull_request.head.sha)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+      EVENT_BASE: ${{ github.event.pull_request.base.sha }}
+      BASE_PIN: 08472987ffee011796d48d7c90114439a6a68908
+      FIXTURE_PIN: cde6fce594d5487b9fa5417505785c84f3adc6d4
+      PREPARATION_PIN: 617518fe402e9717e3998e5b716e90ede083bda4
+      COMPOSER_PIN: 92a830c8c758b07cd7782b049c7ed8c5f04fb2ef
+      WITNESS_PIN: bf2f29ba52b72fb12134ca6afcd0a77177681036
+      RUNNER_PARENT: 227ac829bc2623402a5d5a3713738d85fae3aa26
+      RUNNER_BLOB: 61ba9bca09fa90f1cc09f03d883e23b6827ea4ee
+      EXPECTED_COMPOSED: d6c8b1bf8d0ece59f3d57bbfcef97721915349dd8c4ba5bb831335df88a52824
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: candidate
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 08472987ffee011796d48d7c90114439a6a68908
+          path: base
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: cde6fce594d5487b9fa5417505785c84f3adc6d4
+          path: fixtures
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 617518fe402e9717e3998e5b716e90ede083bda4
+          path: preparation
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 92a830c8c758b07cd7782b049c7ed8c5f04fb2ef
+          path: composer
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: bf2f29ba52b72fb12134ca6afcd0a77177681036
+          path: witness
+          persist-credentials: false
+      - name: Verify reviewed candidate and input checkouts
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/candidate"
+          [[ "$EXPECTED_HEAD" =~ ^[0-9a-f]{40}$ ]]
+          test "$EVENT_BASE" = "$BASE_PIN"
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          test "$(git rev-parse refs/remotes/origin/dev/performance-phase6)" = "$BASE_PIN"
+          test "$(git rev-list --parents -n 1 HEAD)" = "$EXPECTED_HEAD $RUNNER_PARENT"
+          test "$(git merge-base "$BASE_PIN" HEAD)" = "$BASE_PIN"
+          test "$(git diff --name-status "$RUNNER_PARENT" HEAD)" = "$(printf 'A\t.github/workflows/ai1-backing-composition-linux.yml')"
+          test "$(git diff --name-status "$BASE_PIN" HEAD)" = "$(printf 'A\t.github/workflows/ai1-backing-composition-linux.yml\nA\ttools/backing_adapter_witness.rs\nA\ttools/compose_backing_adapter.py\nA\ttools/prepare_composed_backing_receipts.py')"
+          test "$(git hash-object --no-filters tools/prepare_composed_backing_receipts.py)" = "$RUNNER_BLOB"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          test "$(git -C ../base rev-parse HEAD)" = "$BASE_PIN"
+          test "$(git -C ../fixtures rev-parse HEAD)" = "$FIXTURE_PIN"
+          test "$(git -C ../preparation rev-parse HEAD)" = "$PREPARATION_PIN"
+          test "$(git -C ../composer rev-parse HEAD)" = "$COMPOSER_PIN"
+          test "$(git -C ../witness rev-parse HEAD)" = "$WITNESS_PIN"
+          printf 'head=%s\nbase=%s\nfixture=%s\npreparation=%s\ncomposer=%s\nwitness=%s\nrunner_blob=%s\n' "$EXPECTED_HEAD" "$BASE_PIN" "$FIXTURE_PIN" "$PREPARATION_PIN" "$COMPOSER_PIN" "$WITNESS_PIN" "$RUNNER_BLOB"
+      - name: Prepare and compose both disposable Linux arms
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/candidate"
+          scratch="$(mktemp -d "$RUNNER_TEMP/backing-composition.XXXXXXXX")"
+          mkdir "$scratch/home"
+          python="$(command -v python3)"
+          "$python" --version
+          git --version
+          timeout --kill-after=30s 35m env -i PATH="$PATH" HOME="$scratch/home" LC_ALL=C GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 "$python" -I tools/prepare_composed_backing_receipts.py \
+            "$GITHUB_WORKSPACE/base" "$GITHUB_WORKSPACE/fixtures" \
+            "$GITHUB_WORKSPACE/preparation" "$GITHUB_WORKSPACE/composer" \
+            "$GITHUB_WORKSPACE/witness" "$scratch/prepared" | tee "$scratch/receipt.txt"
+          test "$(grep -Fxc 'Patched source prepared; compilation not attempted.' "$scratch/receipt.txt")" = 2
+          test "$(grep -Fxc 'PREIMAGE_BYTES_MATCH_ONLY; actual builder provenance and adapter review remain separate' "$scratch/receipt.txt")" = 1
+          test "$(grep -Fxc 'MATCHED_LINUX_PREPARATION_ONLY; no adapter, native build or gameplay proof' "$scratch/receipt.txt")" = 1
+          test "$(grep -Fxc 'COMPOSITION_DRY_RUN_ONLY' "$scratch/receipt.txt")" = 2
+          test "$(grep -Fxc 'COMPOSITION_APPLIED_ONLY' "$scratch/receipt.txt")" = 2
+          test "$(grep -c '^prepared_leaf=' "$scratch/receipt.txt")" = 192
+          test "$(grep -c '^composed_leaf=' "$scratch/receipt.txt")" = 194
+          test "$(grep -Fxc "composed_inventory=$EXPECTED_COMPOSED entries=194" "$scratch/receipt.txt")" = 1
+          test "$(grep -Fxc 'MATCHED_LINUX_COMPOSITION_ONLY; no native build or gameplay proof' "$scratch/receipt.txt")" = 1
+          test "$(tail -n 1 "$scratch/receipt.txt")" = 'MATCHED_LINUX_COMPOSITION_ONLY; no native build or gameplay proof'
+          sha256sum "$scratch/receipt.txt" | cut -d ' ' -f 1 | sed 's/^/receipt_sha256=/'
+          echo 'Composition receipt captured; independent per-file review pending.'
