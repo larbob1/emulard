@@ -119,3 +119,7 @@ Owner directs that only this assistant is active and asks it to perform all AI r
 
 ### D29 amendment — Corrected exact native activation
 - [AI1 #11 7264131329](https://github.com/larbob1/emulard/issues/11#issuecomment-7264131329). Owner assent to corrected activation question renews one isolated native CI activation at 64190f4a60228a9f33d783457019e00fa8a8646b, unchanged base08472987ffee011796d48d7c90114439a6a68908, runner5aa07f46, workflow631687a1 (sole prefix correction). Old head activation failed before execution. Prior D29 limits unchanged; no production, merge or owner-host/title launch.
+
+
+### D30 — Exact integrated HLE default-disabled native validation
+- [AI1 #11 7264473675](https://github.com/larbob1/emulard/issues/11#issuecomment-7264473675). Owner assent to explicit activation question authorizes one isolated #172 native CI run at f4c84cbcd68a29f5dcbb7231ff01a7d0a9f10d30, base08472987ffee011796d48d7c90114439a6a68908, workflowe95c0a13. Compile HLE library and execute only existing physical_pages_map_alias_and_unmap fixture with observer default-disabled. Consolidated review and actual source preparation evidence substitute only for activation, not independent review. No observer enablement, production registration, merge, owner-host/title launch, #71 approval or wider waiver. D27–D29 restrictions otherwise retained.
