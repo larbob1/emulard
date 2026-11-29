@@ -33,6 +33,40 @@ def lf(data):
     return data.replace(b"\r\n", b"\n")
 
 
+def newline_counts(data):
+    crlf = data.count(b"\r\n")
+    return crlf, data.count(b"\n") - crlf, data.count(b"\r") - crlf
+
+
+def uniform_lf(data):
+    crlf, lone_lf, bare_cr = newline_counts(data)
+    if bare_cr or (crlf and lone_lf):
+        raise ValueError("Mixed or bare-CR source newlines; discard checkout")
+    return lf(data)
+
+
+def raw_receipt(stage, name, data):
+    crlf, lone_lf, bare_cr = newline_counts(data)
+    print(f"newline stage={stage} path={name} raw_sha256={hashlib.sha256(data).hexdigest()} "
+          f"canonical_blob={blob(lf(data))} crlf={crlf} lf={lone_lf} bare_cr={bare_cr}",
+          flush=True)
+
+
+def inventory_delta(before, after):
+    return {name for name in before.keys() | after.keys()
+            if before.get(name) != after.get(name)}
+
+
+def inverse_bytes(original, reversed_data):
+    canonical = uniform_lf(original)
+    if uniform_lf(reversed_data) != canonical or blob(canonical) != PRE:
+        raise ValueError("Inverse is not the exact pinned canonical preimage")
+    restored = canonical.replace(b"\n", b"\r\n") if newline_counts(original)[0] else canonical
+    if restored != original:
+        raise ValueError("Inverse newline reconstruction differs from original raw bytes")
+    return restored
+
+
 def git(root, *args, data=None):
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
     return subprocess.run(["git", *args], cwd=root, input=data, check=True,
@@ -126,9 +160,14 @@ def main():
             return result
 
         before = snapshot(scan_status=True)
-        if (before.get(LIB, (None,))[0] != "file"
-                or blob(lf((root / LIB).read_bytes())) != PRE or MODULE in before):
+        if before.get(LIB, (None,))[0] != "file" or MODULE in before:
             raise ValueError("Wrong prepared lib or module already exists")
+        lib = root / LIB
+        original = lib.read_bytes()
+        raw_receipt("before", LIB, original)
+        if (before[LIB] != ("file", hashlib.sha256(original).hexdigest())
+                or blob(uniform_lf(original)) != PRE):
+            raise ValueError("Wrong prepared lib or raw inventory identity")
         patch = lf((own / "patches/ai6-delivery-terminal-preview.patch").read_bytes())
         if blob(patch) != PATCH:
             raise ValueError("Wrong canonical patch bytes")
@@ -143,7 +182,12 @@ def main():
             git(root, "apply", "-", data=patch)
             after = snapshot()
             for name, pin in ((LIB, POST), (MODULE, NEW)):
-                if after.get(name, (None,))[0] != "file" or blob(lf((root / name).read_bytes())) != pin:
+                if after.get(name, (None,))[0] != "file":
+                    raise ValueError("Missing canonical postimage: " + name)
+                data = (root / name).read_bytes()
+                raw_receipt("forward", name, data)
+                if (after[name] != ("file", hashlib.sha256(data).hexdigest())
+                        or blob(uniform_lf(data)) != pin):
                     raise ValueError("Wrong canonical postimage: " + name)
             expected = dict(before)
             expected.update({LIB: after[LIB], MODULE: after[MODULE]})
@@ -156,8 +200,41 @@ def main():
         if snapshot() != after:
             raise ValueError("Reverse check changed checkout; discard checkout")
         git(root, "apply", "--reverse", "-", data=patch)
+        reversed_inventory = snapshot()
+        changed = inventory_delta(before, reversed_inventory)
+        for name in sorted(changed):
+            print(f"inverse_delta path={name} before={before.get(name)!r} "
+                  f"after={reversed_inventory.get(name)!r}", flush=True)
+        if not changed <= {LIB} or reversed_inventory.get(LIB, (None,))[0] != "file":
+            raise ValueError("Unexpected inverse inventory delta; discard checkout")
+        reversed_data = lib.read_bytes()
+        raw_receipt("reverse", LIB, reversed_data)
+        if reversed_inventory[LIB] != ("file", hashlib.sha256(reversed_data).hexdigest()):
+            raise ValueError("Inverse raw identity changed")
+        restored = inverse_bytes(original, reversed_data)
+        if restored != reversed_data:
+            # Git may normalize the working-tree newline convention on reverse.
+            # Restore ONLY the independently proven original LIB representation,
+            # never normalize the full inventory or accept canonical equality alone.
+            if snapshot() != reversed_inventory:
+                raise ValueError("Inverse inventory changed before restoration")
+            lib_id = ordinary(lib, directory=False)
+            with lib.open("r+b") as stream:
+                info = os.fstat(stream.fileno())
+                if ((info.st_dev, info.st_ino) != lib_id or info.st_nlink != 1
+                        or not stat.S_ISREG(info.st_mode) or stream.read() != reversed_data
+                        or ordinary(lib, directory=False) != lib_id
+                        or root_identity(root) != identity):
+                    raise ValueError("Inverse file identity changed before restoration")
+                stream.seek(0)
+                stream.write(restored)
+                stream.truncate()
+                stream.flush()
+            if ordinary(lib, directory=False) != lib_id or lib.read_bytes() != restored:
+                raise ValueError("Inverse restoration readback mismatch")
+            raw_receipt("restored", LIB, restored)
         if snapshot() != before:
-            raise ValueError("Inverse did not restore exact raw inventory; discard checkout")
+            raise ValueError("Compound inverse did not restore exact raw inventory; discard checkout")
         if apply_and_verify() != after:
             raise ValueError("Reapply did not reproduce exact raw inventory; discard checkout")
         git(root, "diff", "--check")
