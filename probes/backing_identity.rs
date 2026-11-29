@@ -3,6 +3,9 @@
 //! No host calls, runtime flags, lock acquisition, writer admission or delivery.
 //! A future adapter must serialize events with the actual mapping writer and
 //! resolve/validate with its borrowed reader, and drop retirements outside locks.
+//! Limits cap model elements/work, not native allocation bytes or wall time.
+//! The adapter must bound outstanding detached retirement batches and promptly
+//! release them; the model does not track cumulative retired backing capacity.
 use std::{
     collections::BTreeMap,
     sync::{Arc, atomic::{AtomicUsize, Ordering}},
@@ -110,7 +113,9 @@ impl<T: ?Sized> Mirror<T> {
     }
 
     // Only for a successful individual committed host view. Borrow owner so
-    // disabled/rejected calls do not clone or consume it.
+    // disabled/rejected calls do not clone or consume it. The extent must be
+    // immutable authoritative owner metadata: the indexed-alias check cannot
+    // detect a conflicting extent after all views of that owner are removed.
     pub fn insert(&mut self, at: usize, len: usize, owner: &Arc<T>,
                   offset: usize, extent: usize) -> Retired<T> {
         if let Err(r) = self.advance() { return r; }
@@ -138,6 +143,8 @@ impl<T: ?Sized> Mirror<T> {
     // Bounded read-local refusal never pretends to be a complete plan.
     // In contrast to an uncertain event/index failure, an exhausted reader
     // budget or a hole does not mutate the authoritative observation state.
+    // None means unknown for this query, not proof of an unmapped range or
+    // permission to access it. CAS retry is not a strict time bound.
     pub fn resolve(&self, address: usize, len: usize) -> Option<Plan<T>> {
         if self.state != State::Complete || len == 0 { return None; }
         let end = address.checked_add(len)?;
@@ -332,23 +339,48 @@ mod tests {
         assert!(n.resolve(0, 8).is_none()); // releases builder reservation on refusal
         let p = n.resolve(0, 4).unwrap();
         assert!(n.resolve(4, 4).is_none());
+        let retired = n.remove(0, 4);
+        drop(retired);
+        assert!(!n.current(&p));
+        assert!(n.resolve(4, 4).is_none()); // stale plan still holds its permit
+        let budget = Arc::clone(n.budget.as_ref().unwrap());
+        assert_eq!(budget.load(Ordering::Acquire), 1);
+        drop(n.uncertain());
+        assert_eq!(n.state(), State::Unknown);
+        assert_eq!(budget.load(Ordering::Acquire), 1); // no reset on uncertainty
         drop(p);
-        assert!(n.resolve(4, 4).is_some());
+        assert_eq!(budget.load(Ordering::Acquire), 0);
+        assert!(n.resolve(4, 4).is_none()); // Unknown stays sticky
+
+        let mut fresh = Mirror::new(true, Limits { plans: 1, ..limits() });
+        map(&mut fresh, 0, 4, &b, 0);
+        let p = fresh.resolve(0, 4).unwrap();
+        assert!(fresh.resolve(0, 4).is_none());
+        drop(p);
+        assert!(fresh.resolve(0, 4).is_some());
     }
 
     #[test]
     fn retirement_and_plan_pin_independently() {
-        let a = Arc::new(1);
-        let weak = Arc::downgrade(&a);
-        let mut m = Mirror::new(true, limits());
-        map(&mut m, 0, 4, &a, 0);
-        let p = m.resolve(0, 4).unwrap();
-        let retired = m.remove(0, 4);
-        drop(a);
-        drop(p);
-        assert!(weak.upgrade().is_some());
-        drop(retired);
-        assert!(weak.upgrade().is_none());
+        for plan_first in [true, false] {
+            let a = Arc::new(1);
+            let weak = Arc::downgrade(&a);
+            let mut m = Mirror::new(true, limits());
+            map(&mut m, 0, 4, &a, 0);
+            let p = m.resolve(0, 4).unwrap();
+            let retired = m.remove(0, 4);
+            drop(a);
+            if plan_first {
+                drop(p);
+                assert!(weak.upgrade().is_some()); // retired record alone
+                drop(retired);
+            } else {
+                drop(retired);
+                assert!(weak.upgrade().is_some()); // stale plan alone
+                drop(p);
+            }
+            assert!(weak.upgrade().is_none());
+        }
     }
 
     #[test]
