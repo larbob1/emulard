@@ -89,7 +89,10 @@ impl<T: ?Sized> MappingObserver<T> {
 
     // The caller declares an EMPTY output before the mapping reader.
     // Never replace an owning plan or return one to a temporary under guard.
-    // None means unknown, not a proof of an unmapped range or permission.
+    // A false result means no certified observation; the outer slot may
+    // still contain an owning rejected plan. Never clear or drop that plan
+    // under either guard. None is not proof of an unmapped range or permission.
+    // A true result is an observation at the final health check, not a lease.
     pub(crate) fn resolve_into(&self, _witness: &Reading, at: usize, len: usize,
                                out: &mut Option<MappingPlan<T>>) -> bool {
         if out.is_some() || !self.healthy.load(Ordering::Acquire) { return false; }
@@ -100,7 +103,9 @@ impl<T: ?Sized> MappingObserver<T> {
         if !self.healthy.load(Ordering::Acquire) { return false; }
         // No replacement; caller retains ownership outside both guards.
         *out = domain.mirror.resolve(at, len).map(MappingPlan);
-        out.is_some()
+        // Revocation may race even while the domain lock is held. Preserve
+        // the owning output on rejection for retirement outside both guards.
+        out.is_some() && self.healthy.load(Ordering::Acquire)
     }
 
     pub(crate) fn current(&self, _witness: &Reading, plan: &MappingPlan<T>) -> bool {
@@ -109,7 +114,9 @@ impl<T: ?Sized> MappingObserver<T> {
             Ok(guard) => guard,
             Err(_) => { self.revoke(); return false; }
         };
-        self.healthy.load(Ordering::Acquire) && domain.mirror.current(&plan.0)
+        // Check health last; this is a snapshot, not immunity to revocation
+        // after the observation or permission to write through the plan.
+        domain.mirror.current(&plan.0) && self.healthy.load(Ordering::Acquire)
     }
 }
 
