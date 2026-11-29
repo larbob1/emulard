@@ -14,7 +14,7 @@ FIXTURE = "probes/ai6_delivery_terminal_native.rs"
 FIXTURE_PIN = "c68ea7d17541a4d5ffc3c5e178016b06299cd1f0"
 MODULE_POST = "88abde5c80dab3a95de9e9c2986c3b17dc51185f"
 CORE_PINS = {
-    "tools/prepare_ai6_delivery_terminal_preview.py": "6235bb75b762792912741f9395b1d38733a3ec31",
+    "tools/prepare_ai6_delivery_terminal_preview.py": "cf515100854512744794ecb712f7b1d904366ef6",
     "patches/ai6-delivery-terminal-preview.patch": "5342aa50c85b607977e25fbcb1fc7c58d4445054",
     "docs/ai6-delivery-terminal-preview.md": "a16125fa1e6d73c0cd5e82086df0423216e25b90",
 }
