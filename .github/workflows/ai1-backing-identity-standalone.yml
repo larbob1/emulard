@@ -13,13 +13,14 @@ jobs:
       github.event.pull_request.number == 163 &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.head_ref == 'dev/performance-phase6-ai1-backing-identity-model-7261415291' &&
-      github.event.label.name == format('backing-ok-{0}', github.event.pull_request.head.sha)
+      github.event.label.name == format('bk-ok-{0}', github.event.pull_request.head.sha)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
       EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
       EVENT_BASE: ${{ github.event.pull_request.base.sha }}
       BASE_PIN: 08472987ffee011796d48d7c90114439a6a68908
+      REVIEWED_WORKFLOW_PARENT: 993c7a26eccb3510875a6b199efd7d2d08204e81
       MODEL_PIN: 2dd5632ef55d62768bfcd7286b3df45aa1d6a97a
       MODEL_BLOB: 4de0938828ac1514edb15bfe9c72e71e199f7072
       TOOLCHAIN: 1.98.1-x86_64-unknown-linux-gnu
@@ -37,7 +38,8 @@ jobs:
           test "$EVENT_BASE" = "$BASE_PIN"
           test "$(git rev-parse refs/remotes/origin/dev/performance-phase6)" = "$BASE_PIN"
           test "$(git merge-base "$BASE_PIN" HEAD)" = "$BASE_PIN"
-          test "$(git rev-parse HEAD^)" = "$MODEL_PIN"
+          test "$(git rev-parse HEAD^)" = "$REVIEWED_WORKFLOW_PARENT"
+          test "$(git rev-parse "$REVIEWED_WORKFLOW_PARENT^")" = "$MODEL_PIN"
           test "$(git rev-parse "$MODEL_PIN:probes/backing_identity.rs")" = "$MODEL_BLOB"
           test "$(git hash-object probes/backing_identity.rs)" = "$MODEL_BLOB"
           test "$(git diff --name-status "$MODEL_PIN" HEAD)" = "$(printf 'A\t.github/workflows/ai1-backing-identity-standalone.yml')"
