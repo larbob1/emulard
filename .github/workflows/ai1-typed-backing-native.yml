@@ -14,7 +14,7 @@ jobs:
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.head_ref == 'dev/performance-phase6-ai1-typed-native-20261129' &&
       github.event.pull_request.base.sha == '08472987ffee011796d48d7c90114439a6a68908' &&
-      github.event.label.name == format('typed-native-ok-{0}', github.event.pull_request.head.sha)
+      github.event.label.name == format('tn-ok-{0}', github.event.pull_request.head.sha)
     runs-on: windows-latest
     timeout-minutes: 45
     env:
