@@ -155,7 +155,7 @@ def receipt_lines(raw):
     return lines
 
 
-def preparer_receipts(cmd, phase):
+def preparer_receipts(cmd, phase, warning_check=None):
     # Capture each invocation separately; no provisional line is proof of success.
     def bounded(data):
         return repr((data or b"")[:4096])
@@ -173,7 +173,9 @@ def preparer_receipts(cmd, phase):
     if p.stderr != b"":
         print(f"preparer_stderr_rejected phase={phase} stdout={bounded(p.stdout)} "
               f"stderr={bounded(p.stderr)}", flush=True)
-        raise ValueError("unexpected successful preparer stderr: " + phase)
+        if warning_check is None:
+            raise ValueError("unexpected successful preparer stderr: " + phase)
+        warning_check(p.stderr)
     try:
         return receipt_lines(p.stdout)
     except (ValueError, UnicodeError):
@@ -261,20 +263,110 @@ def inv_line(stage, inv):
     return f"inventory stage={stage} entries={len(inv)} raw_sha256={inv_digest(inv)}"
 
 
-def attr_lines(runtime):
-    fields = git(runtime, "check-attr", "-z", "text", "eol", "--", LIB, MODULE).split(b"\0")
-    need(len(fields) == 13 and fields[-1] == b"", "attribute framing")
+def attr_lines(runtime, names=(LIB, MODULE)):
+    fields = git(runtime, "check-attr", "-z", "text", "eol", "--", *names).split(b"\0")
+    need(len(fields) == 6 * len(names) + 1 and fields[-1] == b"", "attribute framing")
     observed = {}
-    for i in range(0, 12, 3):
+    for i in range(0, len(fields) - 1, 3):
         name, attr, val = fields[i:i+3]
         key = (name, attr)
         need(key not in observed and re.fullmatch(rb"[A-Za-z0-9_-]{1,32}", val),
              "attribute value or duplicate")
         observed[key] = val.decode("ascii")
-    need(set(observed) == {(name.encode("ascii"), attr) for name in (LIB, MODULE)
+    need(set(observed) == {(name.encode("ascii"), attr) for name in names
                            for attr in (b"text", b"eol")}, "attribute key set")
     return [f"attributes path={name} text={observed[name.encode('ascii'), b'text']} "
-            f"eol={observed[name.encode('ascii'), b'eol']}" for name in (LIB, MODULE)]
+            f"eol={observed[name.encode('ascii'), b'eol']}" for name in names]
+
+
+# Only exact paths observed in #160 run46289947942 core:apply.
+CORE_WARNING_PATHS = (
+    "crates/victory-gpu/src/inplace.rs",
+    "crates/victory-gpu/src/pipeline/library.rs",
+    "crates/victory-gpu/src/pipeline/make.rs",
+    "crates/victory-gpu/src/queue.rs",
+    "crates/victory-gpu/src/shadow.rs",
+    "crates/victory-gpu/src/texture.rs",
+    "crates/victory-gpu/src/watch.rs",
+    "crates/victory-hle/src/modules/dstorage.rs",
+    "crates/victory-hle/src/modules/xmem.rs",
+)
+
+
+def warning_line(name):
+    return (f"warning: in the working copy of '{name}', CRLF will be replaced by LF "
+            "the next time Git touches it")
+
+
+def core_warning_paths(raw):
+    need(0 < len(raw) <= 4096, "core warning length")
+    lines = receipt_lines(raw)
+    allowed = {warning_line(name): name for name in CORE_WARNING_PATHS}
+    need(len(lines) <= len(allowed) and len(set(lines)) == len(lines) and
+         all(line in allowed for line in lines), "unexpected or duplicate core warning")
+    return {allowed[line] for line in lines}
+
+
+def warning_parser_controls():
+    first, second = CORE_WARNING_PATHS[:2]
+    row = warning_line(first).encode("ascii")
+    row2 = warning_line(second).encode("ascii")
+    cases = [
+        (row + b"\n", {first}),
+        (row + b"\r\n" + row2 + b"\r\n", {first, second}),
+        (row + b"\n" + row + b"\n", None),
+        (row + b"\nerror: unrelated\n", None),
+        (warning_line(LIB).encode("ascii") + b"\n", None),
+        (row.replace(b"CRLF", b"LF") + b"\n", None),
+        (row, None),
+        (row + b"\n\n", None),
+        (b"", None),
+        (b"x" * 4097, None),
+    ]
+    accepted = rejected = 0
+    for raw, expected in cases:
+        try:
+            result = core_warning_paths(raw)
+        except (ValueError, UnicodeError):
+            need(expected is None, "unexpected warning parser rejection")
+            rejected += 1
+        else:
+            need(expected is not None and result == expected, "unexpected warning parser acceptance")
+            accepted += 1
+    need((accepted, rejected) == (2, 8), "warning parser control totals")
+    print("core_warning_controls accepted=2 rejected=8; synthetic framing only", flush=True)
+
+
+def warning_baseline(runtime, before):
+    attrs = dict(zip(CORE_WARNING_PATHS, attr_lines(runtime, CORE_WARNING_PATHS), strict=True))
+    return {name: (bound_bytes(runtime, before, name), attrs[name]) for name in CORE_WARNING_PATHS}
+
+
+def check_core_warnings(raw, runtime, core, identity, before, evidence):
+    warned = core_warning_paths(raw)
+    after = snap(core, runtime, identity)
+    attrs = dict(zip(CORE_WARNING_PATHS, attr_lines(runtime, CORE_WARNING_PATHS), strict=True))
+    for name in warned:
+        data, old_attr = evidence[name]
+        need(b"\r\n" in data and old_attr in (
+            f"attributes path={name} text=auto eol=lf",
+            f"attributes path={name} text=set eol=lf"),
+            "warning lacks CRLF/attribute evidence: " + name)
+        need(attrs[name] == old_attr and before[name] == after.get(name) and
+             bound_bytes(runtime, after, name) == data, "warned path changed: " + name)
+    # Reproduce the diagnostics independently on the final core state. This
+    # demonstrates a matching Git diagnostic, not historical subcommand identity.
+    replay = subprocess.run(["git", "diff", "--check"], cwd=runtime, env=env(),
+                            timeout=120, capture_output=True)
+    if (replay.returncode != 0 or replay.stdout != b"" or not replay.stderr):
+        print(f"core_warning_replay_failed exit={replay.returncode} "
+              f"stdout={replay.stdout[:4096]!r} stderr={replay.stderr[:4096]!r}", flush=True)
+        raise ValueError("warning replay failed")
+    need(core_warning_paths(replay.stderr) == warned, "warning replay set differs")
+    need(snap(core, runtime, identity) == after and
+         attr_lines(runtime, CORE_WARNING_PATHS) == list(attrs.values()), "warning replay changed source")
+    for name in sorted(warned):
+        print(f"core_warning_reproduced path={name} scope=provisional-core-apply", flush=True)
 
 
 def core_prefix(before, original, attrs):
@@ -321,6 +413,7 @@ def prepare(runtime, core):
     before = snap(core, runtime, identity)
     original = bound_bytes(runtime, before, LIB)
     attrs = attr_lines(runtime)
+    warning_evidence = warning_baseline(runtime, before)
     need(snap(core, runtime, identity) == before, "baseline changed while reading receipts")
     old = before
     for path, delta in ((CORE, {LIB, MODULE}), (NATIVE, {MODULE})):
@@ -335,7 +428,9 @@ def prepare(runtime, core):
         else:
             require_receipts(dry, [["Dry check: exact native fixture pre/post pins and unchanged inventory"]],
                              path + ":dry")
-        applied = preparer_receipts(cmd + ["--apply"], path + ":apply")
+        warning_check = (lambda raw: check_core_warnings(raw, runtime, core, identity,
+                                                        before, warning_evidence)) if path == CORE else None
+        applied = preparer_receipts(cmd + ["--apply"], path + ":apply", warning_check)
         new = snap(core, runtime, identity)
         changed = {k for k in old.keys() | new.keys() if old.get(k) != new.get(k)}
         need(changed == delta and old.keys() <= new.keys(), "unexpected preparer delta")
@@ -425,6 +520,7 @@ def main():
     need(sys.platform == "win32" and sys.version_info >= (3, 12), "Windows Python 3.12+ required")
     verify_checkout(ns.expected_head)
     receipt_child_controls()
+    warning_parser_controls()
     sys.dont_write_bytecode = True
     import prepare_ai6_delivery_terminal_preview as core
     run([sys.executable, "-B", ROOT / PARENT, "--self-check"], ROOT, 120)
