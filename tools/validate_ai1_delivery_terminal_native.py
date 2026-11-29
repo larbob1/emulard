@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parent.parent
 BASE = "08472987ffee011796d48d7c90114439a6a68908"
 UPSTREAM = "51700c6d43a3507fa65e50fe4bb64074ce706cd4"
 FIXTURE = "ba754cae4478275ffc6e1450aba5586f66bef9e3"
-RUNNER = "10be67f1810ed2d959f147e52d5b488b8af9bd4a"
+RUNNER = "db8a5ce6c2b283b7c3cc4ba5530924ab5b0ad640"
 TARGET = "x86_64-pc-windows-msvc"
 TOOLCHAIN = "1.98.1-" + TARGET
 CORE = "tools/prepare_ai6_delivery_terminal_preview.py"
@@ -32,7 +32,7 @@ PINS = {
     "probes/ai6_delivery_terminal_native.rs": (FIXTURE, "c68ea7d17541a4d5ffc3c5e178016b06299cd1f0"),
     "docs/ai6-delivery-terminal-preview.md": (FIXTURE, "a16125fa1e6d73c0cd5e82086df0423216e25b90"),
     "docs/ai6-delivery-terminal-native.md": (FIXTURE, "66af1985f6c84d37d2e2fa7ea7e05675160d9b76"),
-    PARENT: (RUNNER, "928c508019e984f5b044e021ac0f87c57a45495d"),
+    PARENT: (RUNNER, "1c1df4dcf5dd75784be0a11c8c11edef5ca42e39"),
     BUILDER: (BASE, "31bc201ad006b304542e8b03405c1a9090d76804"),
 }
 
@@ -115,6 +115,7 @@ def ordinary(path, directory):
 
 def path_identity(path, directory):
     info = ordinary(path, directory).lstat()
+    need(info.st_ino != 0, "unavailable file identity")
     return info.st_dev, info.st_ino
 
 
@@ -257,7 +258,13 @@ def main():
             need(all(not output.samefile(r[1]) and not exe.samefile(r[2]) for r in receipts),
                  "aliased profile roots or executables")
             receipts.append((profile, output, exe, digest, root_id, exe_id))
-        args = [sys.executable, "-B", ROOT / PARENT, "--runtime", runtime]
+        receipt = {"owned": owned_id, "runtime": runtime_id}
+        for profile, _, _, _, root_id, exe_id in receipts:
+            receipt[profile + "_root"] = root_id
+            receipt[profile + "_exe"] = exe_id
+        need(len(set(receipt.values())) == 6, "aliased build identities")
+        args = [sys.executable, "-B", ROOT / PARENT, "--runtime", runtime,
+                "--identity-receipt", json.dumps(receipt, sort_keys=True)]
         for profile, output, exe, digest, _, _ in receipts:
             args.extend(["--" + profile, exe, "--" + profile + "-root", output,
                          "--" + profile + "-sha256", digest])
@@ -271,9 +278,13 @@ def main():
                 need(path_identity(exe, False) == exe_id and sha256(exe) == digest,
                      "executable identity or bytes changed")
         verify_identities()
+        print("build_identity_receipt " + json.dumps(receipt, sort_keys=True), flush=True)
         result = run(args, runtime, 540, capture=True, strict_stderr=True)
         print(result.decode("ascii", errors="strict"), end="", flush=True)
         lines = result.decode("ascii").splitlines()
+        need(lines.count("parser_controls valid=8 rejected=49; not native receipts") == 1 and
+             lines.count("identity_controls valid=4 rejected=7; synthetic filesystem/launch controls") == 1,
+             "missing exact parent self-check totals")
         need(lines.count("runner_complete profiles=2 cases=4") == 1 and
              lines[-1] == "runner_complete profiles=2 cases=4", "missing final parent receipt")
         expected = []
