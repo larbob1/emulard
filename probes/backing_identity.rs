@@ -206,6 +206,7 @@ mod tests {
     fn limits() -> Limits { Limits { views: 8, visits: 8, spans: 8, plans: 2 } }
     fn map(m: &mut Mirror<u8>, va: usize, len: usize, a: &Arc<u8>, off: usize) {
         assert!(m.insert(va, len, a, off, 32).is_empty());
+        assert_eq!(m.state(), State::Complete); // empty retirement alone is not success
     }
 
     #[test]
@@ -329,10 +330,14 @@ mod tests {
     #[test]
     fn read_budgets_bound_work_and_outstanding_plans() {
         let a = Arc::new(1); let b = Arc::new(2);
-        let mut m = Mirror::new(true, Limits { visits: 1, ..limits() });
+        let mut m = Mirror::new(true, Limits { visits: 1, plans: 1, ..limits() });
         map(&mut m, 0, 4, &a, 0);
         map(&mut m, 4, 4, &a, 4);
-        assert!(m.resolve(0, 8).is_none()); // coalescing cannot bypass visit cap
+        for _ in 0..3 {
+            assert!(m.resolve(0, 8).is_none()); // coalescing cannot bypass visit cap
+            assert!(m.resolve(12, 1).is_none()); // hole releases reservation too
+            assert!(m.resolve(0, 4).is_some()); // no permit leak on refusal
+        }
         let mut n = Mirror::new(true, Limits { spans: 1, plans: 1, ..limits() });
         map(&mut n, 0, 4, &a, 0);
         map(&mut n, 4, 4, &b, 0);
