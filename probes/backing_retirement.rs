@@ -151,7 +151,7 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_reservations_and_sticky_emergency() {
+    fn overlapping_reservations_and_sticky_emergency() {
         let mut d = Domain::new(true, limits(), 1);
         let pool = d.pool();
         let owner = Arc::new(1u8);
@@ -200,12 +200,70 @@ mod tests {
     #[test]
     fn wrong_domain_rejected_before_mutation() {
         let mut a = Domain::<u8>::new(true, limits(), 1);
-        let b = Domain::<u8>::new(true, limits(), 1);
-        let mut receiver = b.pool().begin(1);
-        assert_eq!(a.attempt(&mut receiver), Err(WrongDomain));
+        let mut b = Domain::<u8>::new(true, limits(), 1);
+        let pa = a.pool();
+        let pb = b.pool();
+        let mut ba = pa.begin(1);
+        let mut bb = pb.begin(1);
+        let oa = Arc::new(1u8);
+        let ob = Arc::new(2u8);
+        insert(&mut a, &mut ba, 100, &oa);
+        insert(&mut a, &mut ba, 200, &oa);
+        a.remove(&mut ba, 200, 4).unwrap();
+        insert(&mut b, &mut bb, 100, &ob);
+        insert(&mut b, &mut bb, 200, &ob);
+        b.remove(&mut bb, 200, 4).unwrap();
+        let ap = a.mirror.resolve(100, 4).unwrap();
+        let bp = b.mirror.resolve(100, 4).unwrap();
+        let ac = Arc::strong_count(&oa);
+        let bc = Arc::strong_count(&ob);
+        assert_eq!((ac, bc), (4, 4));
+
+        // Nonempty receivers and live plans detect epoch changes and
+        // accidental owner/credit/retirement mutations on each entry.
+        for event in 0..4 {
+            let result = match event {
+                0 => a.attempt(&mut bb),
+                1 => a.insert(&mut bb, 300, 4, &ob, 0, 4),
+                2 => a.remove(&mut bb, 100, 4),
+                3 => a.uncertain(&mut bb),
+                _ => unreachable!(),
+            };
+            assert_eq!(result, Err(WrongDomain));
+            assert_eq!(a.mirror.state(), State::Complete);
+            assert_eq!(b.mirror.state(), State::Complete);
+            assert!(a.mirror.current(&ap));
+            assert!(b.mirror.current(&bp));
+            for d in [&a, &b] {
+                let fresh = d.mirror.resolve(100, 4).unwrap();
+                assert_eq!(fresh.span_count(), 1);
+                assert_eq!(fresh.extent_at(0), Some((0, 4, 4)));
+                assert!(d.mirror.resolve(200, 4).is_none());
+                assert!(d.mirror.resolve(300, 4).is_none());
+            }
+            assert_eq!(Arc::strong_count(&oa), ac);
+            assert_eq!(Arc::strong_count(&ob), bc);
+            for batch in [&ba, &bb] {
+                assert_eq!(batch.normal.len(), 1);
+                assert_eq!(batch.normal[0].len(), 1);
+                assert!(batch.emergency.is_none());
+                assert_eq!(batch.credit.slots, 1);
+            }
+            assert_eq!(pa.0.reserved.load(Ordering::Acquire), 1);
+            assert_eq!(pb.0.reserved.load(Ordering::Acquire), 1);
+        }
+
+        // Positive control: a correct receiver may invalidate A, not B.
+        a.attempt(&mut ba).unwrap();
+        assert!(!a.mirror.current(&ap));
+        assert!(b.mirror.current(&bp));
         assert_eq!(a.mirror.state(), State::Complete);
-        assert!(receiver.normal.is_empty());
-        assert!(receiver.emergency.is_none());
+        assert_eq!(a.mirror.resolve(100, 4).unwrap().extent_at(0), Some((0, 4, 4)));
+        assert_eq!(Arc::strong_count(&oa), ac);
+        assert_eq!(Arc::strong_count(&ob), bc);
+        assert_eq!(ba.normal.len(), 1);
+        assert_eq!(bb.normal.len(), 1);
+        assert!(ba.emergency.is_none() && bb.emergency.is_none());
     }
 
     struct DropReceipt {
