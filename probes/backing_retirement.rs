@@ -238,6 +238,7 @@ mod tests {
                 let fresh = d.mirror.resolve(100, 4).unwrap();
                 assert_eq!(fresh.span_count(), 1);
                 assert_eq!(fresh.extent_at(0), Some((0, 4, 4)));
+                drop(fresh); // free the second plan slot before probing holes
                 assert!(d.mirror.resolve(200, 4).is_none());
                 assert!(d.mirror.resolve(300, 4).is_none());
             }
