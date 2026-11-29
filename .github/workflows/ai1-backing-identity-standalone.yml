@@ -1,0 +1,115 @@
+name: AI1 backing identity standalone
+# Review-only registration; label exact reviewed workflow head to activate.
+on:
+  pull_request:
+    types: [labeled]
+    branches: [dev/performance-phase6]
+permissions:
+  contents: read
+jobs:
+  standalone:
+    if: >-
+      github.repository == 'larbob1/emulard' &&
+      github.event.pull_request.number == 163 &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'dev/performance-phase6-ai1-backing-identity-model-7261415291' &&
+      github.event.label.name == format('bk-ok-{0}', github.event.pull_request.head.sha)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+      EVENT_BASE: ${{ github.event.pull_request.base.sha }}
+      BASE_PIN: 08472987ffee011796d48d7c90114439a6a68908
+      REVIEWED_WORKFLOW_PARENT: 993c7a26eccb3510875a6b199efd7d2d08204e81
+      MODEL_PIN: 2dd5632ef55d62768bfcd7286b3df45aa1d6a97a
+      MODEL_BLOB: 4de0938828ac1514edb15bfe9c72e71e199f7072
+      TOOLCHAIN: 1.98.1-x86_64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify immutable reviewed model and isolated scope
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          test "$EVENT_BASE" = "$BASE_PIN"
+          test "$(git rev-parse refs/remotes/origin/dev/performance-phase6)" = "$BASE_PIN"
+          test "$(git merge-base "$BASE_PIN" HEAD)" = "$BASE_PIN"
+          test "$(git rev-parse HEAD^)" = "$REVIEWED_WORKFLOW_PARENT"
+          test "$(git rev-parse "$REVIEWED_WORKFLOW_PARENT^")" = "$MODEL_PIN"
+          test "$(git rev-parse "$MODEL_PIN:probes/backing_identity.rs")" = "$MODEL_BLOB"
+          test "$(git hash-object probes/backing_identity.rs)" = "$MODEL_BLOB"
+          test "$(git diff --name-status "$MODEL_PIN" HEAD)" = "$(printf 'A\t.github/workflows/ai1-backing-identity-standalone.yml')"
+          test "$(git diff --name-status "$BASE_PIN" HEAD)" = "$(printf 'A\t.github/workflows/ai1-backing-identity-standalone.yml\nA\tprobes/backing_identity.rs')"
+          test -z "$(git status --porcelain)"
+          printf 'head=%s\nbase=%s\nmodel=%s\nblob=%s\n' "$EXPECTED_HEAD" "$BASE_PIN" "$MODEL_PIN" "$MODEL_BLOB"
+      - name: Install pinned compiler and run exact standalone roster
+        shell: bash
+        run: |
+          set -euo pipefail
+          scratch="$(mktemp -d "$RUNNER_TEMP/backing-identity.XXXXXXXX")"
+          export SCRATCH="$scratch"
+          export RUSTUP_HOME="$scratch/rustup" CARGO_HOME="$scratch/cargo"
+          unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS RUSTC RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER
+          rustup toolchain install "$TOOLCHAIN" --profile minimal --no-self-update
+          rustup run "$TOOLCHAIN" rustc -Vv > "$scratch/compiler.txt"
+          cat "$scratch/compiler.txt"
+          grep -Fx 'release: 1.98.1' "$scratch/compiler.txt"
+          grep -Fx 'host: x86_64-unknown-linux-gnu' "$scratch/compiler.txt"
+          rustup run "$TOOLCHAIN" rustc --edition 2021 --test probes/backing_identity.rs -o "$scratch/backing_identity"
+          sha256sum "$scratch/backing_identity"
+          "$scratch/backing_identity" --list --format terse > "$scratch/list.txt"
+          cat "$scratch/list.txt"
+          "$scratch/backing_identity" --test-threads=1 --format pretty > "$scratch/run.txt"
+          cat "$scratch/run.txt"
+          python3 -I - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+          from collections import Counter
+
+          expected = [
+              "disabled_never_retains_owner",
+              "true_extent_and_overflow_fail_closed",
+              "coalesces_contiguous_same_owner_only",
+              "aliases_preserve_va_order",
+              "zero_hole_and_overflow_never_resolve",
+              "refusal_invalidates_but_keeps_exact_view",
+              "partial_success_then_uncertainty_detaches",
+              "epoch_exhaustion_never_wraps",
+              "view_capacity_and_inconsistent_extent_are_sticky",
+              "read_budgets_bound_work_and_outstanding_plans",
+              "retirement_and_plan_pin_independently",
+              "distinct_mirror_tokens_and_invalid_remove",
+              "overlapping_virtual_insert_fails_closed",
+          ]
+
+          def require(condition, message):
+              if not condition:
+                  raise SystemExit(message)
+
+          source = Path("probes/backing_identity.rs").read_text()
+          declared = re.findall(r"#\[test\]\s*fn (\w+)\(", source)
+          require(Counter(declared) == Counter(expected), "source roster mismatch")
+          names = ["tests::" + name for name in expected]
+          root = Path(os.environ["SCRATCH"])
+          listing = (root / "list.txt").read_text().splitlines()
+          # terse list may end in a summary; accept only the exact roster
+          # and, if present, the exact 13 tests / zero benchmarks summary.
+          rows = [line for line in listing if line.strip()]
+          if rows and rows[-1] == "13 tests, 0 benchmarks":
+              rows.pop()
+          require(Counter(rows) == Counter(n + ": test" for n in names), "list roster mismatch")
+
+          actual = [line for line in (root / "run.txt").read_text().splitlines() if line.strip()]
+          require(len(actual) == 15 and actual[0] == "running 13 tests", "run shape mismatch")
+          require(Counter(actual[1:-1]) == Counter("test " + n + " ... ok" for n in names),
+                  "actual named results mismatch")
+          require(re.fullmatch(
+              r"test result: ok\. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in [0-9]+\.[0-9]+s",
+              actual[-1]) is not None, "aggregate receipt mismatch")
+          print("verified exact standalone backing identity roster: 13/13; 0 failed/ignored/measured/filtered")
+          PY
