@@ -9,8 +9,15 @@
 // three acquisition paths. Typed witnesses alone do not prove stream health.
 
 use backing_identity::Plan;
+pub(crate) use backing_identity::Limits as MappingLimits;
 use std::sync::{Mutex, atomic::AtomicBool};
 use crate::watch::{Reading, Remapping};
+
+// Opaque wrappers keep the receiver and plan ownership private to this module.
+// The caller must retain them in an outer lexical scope; the API does not
+// itself prove correct destruction ordering.
+pub(crate) struct MappingBatch<T: ?Sized>(Batch<T>);
+pub(crate) struct MappingPlan<T: ?Sized>(Plan<T>);
 
 pub(crate) struct MappingObserver<T: ?Sized> {
     domain: Mutex<Domain<T>>,
@@ -21,7 +28,7 @@ pub(crate) struct MappingObserver<T: ?Sized> {
 impl<T: ?Sized> MappingObserver<T> {
     // Disabled is absence: no Domain, pool, Arc or lock is constructed.
     // No late enable/reset; eventual startup owner must enforce this.
-    pub(crate) fn startup(enabled: bool, limits: Limits, cap: usize) -> Option<Self> {
+    pub(crate) fn startup(enabled: bool, limits: MappingLimits, cap: usize) -> Option<Self> {
         if !enabled { return None; }
         let domain = Domain::new(true, limits, cap);
         let pool = domain.pool();
@@ -34,8 +41,8 @@ impl<T: ?Sized> MappingObserver<T> {
 
     // Reserve before acquiring PHYSICAL or MAPPING, including zero credit.
     // Batch ownership is deliberately not moved into any witness/event.
-    pub(crate) fn begin_outer(&self, local_cap: usize) -> Batch<T> {
-        self.pool.begin(local_cap)
+    pub(crate) fn begin_outer(&self, local_cap: usize) -> MappingBatch<T> {
+        MappingBatch(self.pool.begin(local_cap))
     }
 
     // Nonallocating sticky revocation, including recovered mapping poison.
@@ -73,9 +80,9 @@ impl<T: ?Sized> MappingObserver<T> {
     // Construct sentinel BEFORE invalidation/effect. Keep the existing
     // writer borrowed until explicit success/refusal or conservative unwind.
     pub(crate) fn attempt<'a>(&'a self, witness: &'a Remapping,
-                              batch: &'a mut Batch<T>) -> MappingAttempt<'a, T> {
+                              batch: &'a mut MappingBatch<T>) -> MappingAttempt<'a, T> {
         let mut pending = MappingAttempt { observer: self, _witness: witness,
-                                       batch, resolved: false };
+                                       batch: &mut batch.0, resolved: false };
         pending.observer.event(pending.batch, |domain, batch| domain.attempt(batch));
         pending
     }
@@ -84,7 +91,7 @@ impl<T: ?Sized> MappingObserver<T> {
     // Never replace an owning plan or return one to a temporary under guard.
     // None means unknown, not a proof of an unmapped range or permission.
     pub(crate) fn resolve_into(&self, _witness: &Reading, at: usize, len: usize,
-                               out: &mut Option<Plan<T>>) -> bool {
+                               out: &mut Option<MappingPlan<T>>) -> bool {
         if out.is_some() || !self.healthy.load(Ordering::Acquire) { return false; }
         let domain = match self.domain.lock() {
             Ok(guard) => guard,
@@ -92,17 +99,17 @@ impl<T: ?Sized> MappingObserver<T> {
         };
         if !self.healthy.load(Ordering::Acquire) { return false; }
         // No replacement; caller retains ownership outside both guards.
-        *out = domain.mirror.resolve(at, len);
+        *out = domain.mirror.resolve(at, len).map(MappingPlan);
         out.is_some()
     }
 
-    pub(crate) fn current(&self, _witness: &Reading, plan: &Plan<T>) -> bool {
+    pub(crate) fn current(&self, _witness: &Reading, plan: &MappingPlan<T>) -> bool {
         if !self.healthy.load(Ordering::Acquire) { return false; }
         let domain = match self.domain.lock() {
             Ok(guard) => guard,
             Err(_) => { self.revoke(); return false; }
         };
-        self.healthy.load(Ordering::Acquire) && domain.mirror.current(plan)
+        self.healthy.load(Ordering::Acquire) && domain.mirror.current(&plan.0)
     }
 }
 
