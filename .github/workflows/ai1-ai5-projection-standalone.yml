@@ -84,10 +84,15 @@ jobs:
           sed -n 's/: test$//p' "$scratch/list" | sort > "$scratch/discovered"
           diff -u "$scratch/expected" "$scratch/discovered"
           [[ "$(grep -Fxc '10 tests, 0 benchmarks' "$scratch/list")" == 1 ]]
+          [[ "$(grep -Ec '^.+$' "$scratch/list")" == 11 ]]
+          [[ "$(grep -Ec '^tests::[A-Za-z0-9_]+: test$' "$scratch/list")" == 10 ]]
           "$scratch/projection-tests" --test-threads=1 --nocapture | tee "$scratch/run"
           sed -n 's/^test \(tests::[^ ]*\) \.\.\. ok$/\1/p' "$scratch/run" | sort > "$scratch/passed"
           diff -u "$scratch/expected" "$scratch/passed"
-          [[ "$(grep -Ec '^test result: ok\. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;' "$scratch/run")" == 1 ]]
+          [[ "$(grep -Fxc 'running 10 tests' "$scratch/run")" == 1 ]]
+          [[ "$(grep -Ec '^.+$' "$scratch/run")" == 12 ]]
+          [[ "$(grep -Ec '^test tests::[A-Za-z0-9_]+ \.\.\. ok$' "$scratch/run")" == 10 ]]
+          [[ "$(grep -Ec '^test result: ok\. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in [0-9]+\.[0-9]{2}s$' "$scratch/run")" == 1 ]]
           [[ "$(git hash-object --no-filters "$SOURCE")" == "$SOURCE_BLOB" ]]
           [[ "$(git hash-object --no-filters "$DOC")" == "$DOC_BLOB" ]]
           [[ "$(git rev-parse HEAD)" == "$EXPECTED_HEAD" ]]
