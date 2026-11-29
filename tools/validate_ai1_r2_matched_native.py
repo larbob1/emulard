@@ -965,7 +965,7 @@ def cargo_output(target, profile, value):
         ordinary(deps, True)
         matches = []
         for item in deps.iterdir():
-            if re.fullmatch(r"victory-[0-9a-f]+\.exe", item.name):
+            if item.name == "victory.exe" or re.fullmatch(r"victory-[0-9a-f]+\.exe", item.name):
                 other = item.lstat()
                 if (other.st_dev, other.st_ino) == (info.st_dev, info.st_ino):
                     matches.append(item)
@@ -1194,7 +1194,8 @@ def main():
         emit("arm_complete", arm=arm, suites=len(PLAN),
              named_passes=sum(len(row["names"]) for row in PLAN), builds=2)
     need(len(artifacts) == 4 and
-         len({tuple(a["identity"]) for a in artifacts}) == len(artifacts)
+         len({tuple(identity) for a in artifacts
+              for identity in (a["identity"], a["cargo_output"]["identity"])}) == 2 * len(artifacts)
          and len({a["path"] for a in artifacts}) == len(artifacts),
          "aliased build artifacts")
     for artifact in artifacts:
