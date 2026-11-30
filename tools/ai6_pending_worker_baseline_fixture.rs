@@ -36,6 +36,51 @@ mod ai6_pending_worker_baseline {
     const GATE_RELEASE_REQUEST: usize = 21;
     const GATE_RECEIVED: usize = 22;
     const FINAL_EMPTY: usize = 23;
+    const LIVE_BEFORE_DISPATCH: usize = 24;
+    const LIVE_EMPTY_BEFORE: usize = 25;
+    const LIVE_EMPTY_AFTER: usize = 26;
+    const LIVE_FINAL_BEFORE: usize = 27;
+    const LIVE_FINAL_AFTER: usize = 28;
+
+    // Non-owning identities only; the original queue handle remains open
+    // throughout the fixture. Never print identities or acquire new refs.
+    #[derive(Clone, Copy)]
+    struct QueueIdentity { queue: usize, work: usize, completion: usize }
+    impl QueueIdentity {
+        fn from_owned_handle(q: *const Queue) -> Self {
+            require(!q.is_null());
+            // SAFETY: the harness owns this open handle from Create.
+            let queue = unsafe { &*q };
+            let id = Self { queue: q as usize,
+                work: Arc::as_ptr(&queue.ports[WORK as usize]) as usize,
+                completion: Arc::as_ptr(&queue.ports[COMPLETION as usize]) as usize };
+            require(id.work != id.completion);
+            id
+        }
+        fn matches(&self, queue: &Queue) -> bool {
+            std::ptr::from_ref(queue) as usize == self.queue
+                && Arc::as_ptr(&queue.ports[WORK as usize]) as usize == self.work
+                && Arc::as_ptr(&queue.ports[COMPLETION as usize]) as usize == self.completion
+                && self.work != self.completion
+                && queue.ports[WORK as usize].mode == Mode::Manual
+                && queue.ports[COMPLETION as usize].mode == Mode::Manual
+                && !queue.terminated.load(Ordering::Acquire)
+        }
+        fn check(&self, q: *const Queue, empty: bool) {
+            require(!q.is_null() && q as usize == self.queue);
+            // SAFETY: only the original owned handle, not closed yet.
+            let queue = unsafe { &*q };
+            require(self.matches(queue));
+            let no_monitors = { lock(&queue.monitors).is_empty() };
+            require(no_monitors);
+            // Only after confirmed producer retirement. No guard spans dispatch.
+            if empty {
+                let work_empty = { lock(&queue.ports[WORK as usize].tasks).is_empty() };
+                let completion_empty = { lock(&queue.ports[COMPLETION as usize].tasks).is_empty() };
+                require(work_empty && completion_empty);
+            }
+        }
+    }
 
     // Reservation is not publication: zero is uncommitted. Readers only
     // sample after join or while the only worker is proven gated and the
@@ -43,6 +88,7 @@ mod ai6_pending_worker_baseline {
     pub(super) struct Sidecar {
         expected: usize,
         expected_block: usize,
+        queue_identity: QueueIdentity,
         next: AtomicUsize,
         slots: [AtomicUsize; CAP],
         overflow: AtomicBool,
@@ -50,9 +96,9 @@ mod ai6_pending_worker_baseline {
         worker: Mutex<Option<JoinHandle<()>>>,
     }
     impl Sidecar {
-        fn new(expected: usize, expected_block: usize) -> Arc<Self> {
+        fn new(expected: usize, expected_block: usize, queue_identity: QueueIdentity) -> Arc<Self> {
             Arc::new(Self {
-                expected, expected_block, next: AtomicUsize::new(0),
+                expected, expected_block, queue_identity, next: AtomicUsize::new(0),
                 slots: std::array::from_fn(|_| AtomicUsize::new(0)),
                 overflow: AtomicBool::new(false), dropped: AtomicBool::new(false),
                 worker: Mutex::new(None),
@@ -117,6 +163,15 @@ mod ai6_pending_worker_baseline {
     pub(super) fn dropped() {
         if let Some(s) = current() { s.dropped(); }
     }
+    // Actual successful submit target. Borrow TLS without Arc ref churn;
+    // no extra mutex, diagnostics, or wait inside the runtime hook.
+    pub(super) fn submitted(queue: &Queue) {
+        ACTIVE.with(|a| {
+            if let Some(s) = a.borrow().as_ref() {
+                s.event(if s.queue_identity.matches(queue) { SUBMIT_OK_MANUAL } else { SUBMIT_OK_OTHER });
+            }
+        });
+    }
     pub(super) struct Scope(Option<Arc<Sidecar>>);
     impl Scope {
         pub(super) fn enter(sidecar: Option<Arc<Sidecar>>) -> Self {
@@ -169,7 +224,9 @@ mod ai6_pending_worker_baseline {
         let ptr = Box::into_raw(Box::new(AsyncBlock {
             queue: q, context: std::ptr::null_mut(), callback: Some(completed), internal: [0;4],
         }));
-        let sidecar = Sidecar::new(expected, ptr as usize);
+        let queue_identity = QueueIdentity::from_owned_handle(q);
+        queue_identity.check(q, false);
+        let sidecar = Sidecar::new(expected, ptr as usize, queue_identity);
         let _scope = Scope::enter(Some(sidecar.clone()));
         let id = (&raw const IDENTITY).cast();
         let (entered_tx, entered_rx) = mpsc::sync_channel(1);
@@ -189,10 +246,12 @@ mod ai6_pending_worker_baseline {
             require(sidecar.dropped.load(Ordering::Acquire));
             require(call(ptr).is_none());
             // Old abort callback must EXIT while the worker is still gated.
+            queue_identity.check(q, false);
+            event(LIVE_BEFORE_DISPATCH);
             require(XTaskQueueDispatch(q, COMPLETION, 0));
             event(DISPATCH_TRUE);
             let gated = sidecar.journal();
-            for kind in [SUBMIT_OK_MANUAL, CALLBACK_ENTER, CALLBACK_EXIT, DISPATCH_TRUE] {
+            for kind in [SUBMIT_OK_MANUAL, LIVE_BEFORE_DISPATCH, CALLBACK_ENTER, CALLBACK_EXIT, DISPATCH_TRUE] {
                 once(&gated, kind);
             }
             require(count(&gated, WORK_RETURN) == 0 && count(&gated, GATE_RECEIVED) == 0);
@@ -204,13 +263,19 @@ mod ai6_pending_worker_baseline {
         event(WORKER_JOINED);
         require(XAsyncGetStatus(ptr, false) == wanted);
         if expected == 0 {
+            queue_identity.check(q, false);
+            event(LIVE_BEFORE_DISPATCH);
             require(XTaskQueueDispatch(q, COMPLETION, 0));
             event(DISPATCH_TRUE);
         }
         // No monitors, other dispatchers, shared ports, or outstanding
         // producers. Queue remains live and not terminated.
+        queue_identity.check(q, true);
+        event(LIVE_EMPTY_BEFORE);
         require(!XTaskQueueDispatch(q, COMPLETION, 0));
         event(DISPATCH_EMPTY);
+        queue_identity.check(q, true);
+        event(LIVE_EMPTY_AFTER);
         let mut size = usize::MAX;
         let mut used = usize::MAX - 1;
         let mut output = [0xa5u8; 16];
@@ -232,13 +297,18 @@ mod ai6_pending_worker_baseline {
         }
         require(call(ptr).is_none());
         // Distinct final observation after result retrieval/cleanup.
+        queue_identity.check(q, true);
+        event(LIVE_FINAL_BEFORE);
         require(!XTaskQueueDispatch(q, COMPLETION, 0));
         event(FINAL_EMPTY);
+        queue_identity.check(q, true);
+        event(LIVE_FINAL_AFTER);
         let events = sidecar.journal();
         for kind in [WORK_ENTER, GATE_RELEASE_REQUEST, GATE_RECEIVED, WORK_RETURN,
                      WORKER_JOINED, REGISTRY_REMOVED, CLEANUP_ENTER, DROP_DONE,
                      PUBLISH, SUBMIT_OK_MANUAL, CALLBACK_ENTER, CALLBACK_EXIT,
-                     DISPATCH_TRUE, DISPATCH_EMPTY, FINAL_EMPTY] {
+                     DISPATCH_TRUE, DISPATCH_EMPTY, FINAL_EMPTY, LIVE_BEFORE_DISPATCH,
+                     LIVE_EMPTY_BEFORE, LIVE_EMPTY_AFTER, LIVE_FINAL_BEFORE, LIVE_FINAL_AFTER] {
             once(&events, kind);
         }
         for kind in [SUBMIT_OK_OTHER, INLINE_FALLBACK, UNEXPECTED_SUPPRESSION] {
@@ -251,9 +321,15 @@ mod ai6_pending_worker_baseline {
         before(&events, GATE_RECEIVED, WORK_RETURN);
         before(&events, WORK_RETURN, WORKER_JOINED);
         before(&events, PUBLISH, SUBMIT_OK_MANUAL);
-        before(&events, WORKER_JOINED, DISPATCH_EMPTY);
-        before(&events, DISPATCH_EMPTY, FINAL_EMPTY);
-        before(&events, DROP_DONE, FINAL_EMPTY);
+        before(&events, WORKER_JOINED, LIVE_EMPTY_BEFORE);
+        before(&events, LIVE_EMPTY_BEFORE, DISPATCH_EMPTY);
+        before(&events, DISPATCH_EMPTY, LIVE_EMPTY_AFTER);
+        before(&events, LIVE_EMPTY_AFTER, LIVE_FINAL_BEFORE);
+        before(&events, LIVE_FINAL_BEFORE, FINAL_EMPTY);
+        before(&events, FINAL_EMPTY, LIVE_FINAL_AFTER);
+        before(&events, DROP_DONE, LIVE_FINAL_BEFORE);
+        before(&events, LIVE_BEFORE_DISPATCH, CALLBACK_ENTER);
+        before(&events, SUBMIT_OK_MANUAL, LIVE_BEFORE_DISPATCH);
         if wanted < 0 || payload.is_empty() {
             before(&events, DROP_DONE, PUBLISH);
         }
