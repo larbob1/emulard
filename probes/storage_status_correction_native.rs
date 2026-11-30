@@ -6,7 +6,13 @@
         assert!(!array.is_null());
         assert_eq!(unsafe { &*array }.refs.load(Ordering::Acquire), 1);
         let lane = l.lanes.get_mut(&0).unwrap();
-        lane.reference_publications = Some(Vec::with_capacity(markers as usize));
+        assert!(lane.reference_publications.is_none());
+        // Transfer the factory's original reference to the observer. The
+        // returned pointer is a borrowed handle used only until terminal.
+        lane.reference_publications = Some(ReferenceObserver {
+            array: Some(array),
+            events: Vec::with_capacity(markers as usize),
+        });
         array
     }
 
@@ -27,13 +33,13 @@
         assert_eq!(l.lanes.len(), 1);
         assert!(!lane.closed);
         assert!(lane.unsubmitted.is_empty());
-        let held_actual: Vec<_> = lane.held.iter().map(|c| match &c.command {
+        let held_actual: Vec<u8> = lane.held.iter().map(|c| match &c.command {
             Command::Read(r) => {
                 assert_eq!(r.options, PAGE_DESTINATION);
                 assert_eq!((r.source_size, r.destination_size), (16, 16));
                 0
             }
-            Command::Status(s) => { assert_eq!(s.array, array); 1 }
+            Command::Status(s) => { assert_eq!(s.array, array); assert_eq!(s.index, 0); 1 }
         }).collect();
         let reads_actual: Vec<_> = lane.reads.iter().map(|(seq, r, _)| {
             assert_eq!((r.source_size, r.destination_size), (16, 16));
@@ -52,7 +58,9 @@
         assert_eq!(unsafe { &*array }.refs.load(Ordering::Acquire), refs);
         let actual: Vec<_> = (0..values.len()).map(|i| result(array.cast(), i as u32)).collect();
         assert_eq!(actual.as_slice(), values);
-        assert_eq!(lane.reference_publications.as_ref().unwrap().as_slice(), publications);
+        let observer = lane.reference_publications.as_ref().unwrap();
+        assert_eq!(observer.array, Some(array));
+        assert_eq!(observer.events.as_slice(), publications);
         let live_reads = lane.reference_reads.iter().filter(|r| r.is_some()).count();
         let live_intervals = lane.reference_intervals.iter().filter(|i| i.is_some()).count();
         assert_eq!(live_reads, lane.reference_order.len());
@@ -75,8 +83,11 @@
         assert!(!tail.submitted && tail.failure.is_none());
         assert_eq!(l.staged, 0);
         assert_eq!(unsafe { &*array }.refs.load(Ordering::Acquire), 1);
+        // Disable the observer before releasing its original external ref.
+        let mut observer = l.lanes.get_mut(&0).unwrap().reference_publications.take().unwrap();
+        assert_eq!(observer.array, Some(array));
         l.lanes.remove(&0).unwrap();
-        let released = release(array);
+        let released = release(observer.array.take().unwrap());
         assert_eq!(released, 0);
         eprintln!("storage_correction_terminal case={} phases={} lanes={} staged={} released={}",
             case, phases, l.lanes.len(), l.staged, released);
@@ -94,6 +105,8 @@
         if !cross { correction_marker(&mut l, array, 0); }
         assert_eq!(l.lanes[&0].unsubmitted.len(), 3);
         l.submit_as(0, false);
+        // In C2 phases 1 and 2 only M0 has been admitted. M1 is not
+        // observed or asserted pending until its separate admission.
         correction_snapshot(&l, array, case, 1, &[0,1], &[(0,0)], &[], &[], 0, 2, &[E_PENDING], &[]);
         let ordinary = l.start().unwrap();
         assert_eq!((ordinary.lane, ordinary.seq, ordinary.request.options, ordinary.staging), (0,0,0,0));
@@ -161,7 +174,7 @@
     fn storage_status_correction_c3() {
         let mut l = lanes(STAGING);
         l.lanes.insert(0, Lane::new(0, 8));
-        let array = correction_array(&mut l, 4);
+        let array = correction_array(&mut l, 5);
         read(&mut l, 0, 0, 16);
         l.submit(0);
         let early = l.start().unwrap();
@@ -175,11 +188,27 @@
         assert_eq!(l.lanes[&0].unsubmitted.len(), 5);
         assert_eq!(unsafe { &*array }.refs.load(Ordering::Acquire), 5);
         for index in 0..4 { assert_eq!(result(array.cast(), index), E_PENDING); }
-        assert!(l.lanes[&0].reference_publications.as_ref().unwrap().is_empty());
+        assert!(l.lanes[&0].reference_publications.as_ref().unwrap().events.is_empty());
         // A flush without marker promotion must not consume the open-tail error.
         l.lanes.get_mut(&0).unwrap().flush();
-        assert!(l.lanes[&0].reference_publications.as_ref().unwrap().is_empty());
-        eprintln!("storage_correction_phase case=3 phase=1 unsubmitted=5 refs=5 publications=0");
+        let lane = &l.lanes[&0];
+        let first = *lane.reference_interval_order.front().unwrap();
+        let interval = lane.reference_intervals[first].unwrap();
+        let values: Vec<_> = (0..4).map(|index| result(array.cast(), index)).collect();
+        let refs = unsafe { &*array }.refs.load(Ordering::Acquire);
+        let observer = lane.reference_publications.as_ref().unwrap();
+        assert_eq!(observer.array, Some(array));
+        assert_eq!(values, vec![E_PENDING; 4]);
+        assert_eq!(refs, 5);
+        assert_eq!(lane.unsubmitted.len(), 5);
+        assert!(lane.held.is_empty() && lane.reads.is_empty() && lane.running.is_empty());
+        assert!(lane.statuses.is_empty());
+        assert!(!interval.submitted);
+        assert_eq!(interval.failure, Some((INVALID_DATA, 0)));
+        assert!(observer.events.is_empty());
+        eprintln!("storage_correction_phase case=3 phase=1 unsubmitted={} refs={} values={:?} markers={} submitted={} failure={:?} publications={:?}",
+            lane.unsubmitted.len(), refs, values, lane.statuses.len(),
+            interval.submitted, interval.failure, observer.events);
         l.submit(0);
         let published = [(0,INVALID_DATA,5,4),(1,S_OK,4,3),(2,S_OK,3,2)];
         correction_snapshot(&l, array, 3, 2, &[], &[(4,0)], &[], &[(5,3)], 0, 2,
@@ -193,5 +222,30 @@
             &[INVALID_DATA,S_OK,S_OK,END_OF_FILE],
             &[(0,INVALID_DATA,5,4),(1,S_OK,4,3),(2,S_OK,3,2),(3,END_OF_FILE,2,1)]);
         assert_eq!(l.next_seq, 6);
-        correction_terminal(&mut l, array, 3, 4);
+
+        // Additional C3 control: later failure, then earlier success. The
+        // earlier successful retirement must decrement the frontier, not
+        // replace the retained failure. Reuse the empty open tail.
+        read(&mut l, 0, 0, 16);
+        read(&mut l, 0, 0, 16);
+        correction_marker(&mut l, array, 4);
+        l.submit(0);
+        let first = l.start().unwrap();
+        let second = l.start().unwrap();
+        assert_eq!((first.seq, second.seq), (6, 7));
+        let prior = [(0,INVALID_DATA,5,4),(1,S_OK,4,3),(2,S_OK,3,2),(3,END_OF_FILE,2,1)];
+        let pending = [INVALID_DATA,S_OK,S_OK,END_OF_FILE,E_PENDING];
+        correction_snapshot(&l, array, 3, 5, &[], &[], &[6,7], &[(8,4)], 0, 2, &pending, &prior);
+        l.finish(second, Err(END_OF_FILE));
+        let lane = &l.lanes[&0];
+        let front = *lane.reference_interval_order.front().unwrap();
+        assert_eq!(lane.reference_intervals[front].unwrap().failure, Some((END_OF_FILE,1)));
+        correction_snapshot(&l, array, 3, 6, &[], &[], &[6], &[(8,4)], 0, 2, &pending, &prior);
+        // The real reference flush requires frontier==0 before publication.
+        l.finish(first, Ok(()));
+        correction_snapshot(&l, array, 3, 7, &[], &[], &[], &[], 0, 1,
+            &[INVALID_DATA,S_OK,S_OK,END_OF_FILE,END_OF_FILE],
+            &[(0,INVALID_DATA,5,4),(1,S_OK,4,3),(2,S_OK,3,2),(3,END_OF_FILE,2,1),(4,END_OF_FILE,2,1)]);
+        assert_eq!(l.next_seq, 9);
+        correction_terminal(&mut l, array, 3, 7);
     }

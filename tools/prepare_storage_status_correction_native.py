@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PATH = "crates/victory-hle/src/modules/dstorage.rs"
 MANIFEST = "probes/storage_status_correction_manifest.json"
 FIXTURE = "probes/storage_status_correction_native.rs"
-MANIFEST_BLOB = "8f47fd2c5baeb79e8b06a89af6519978ecbf1148"
+MANIFEST_BLOB = "226c70998767239ff759994f1851e6aae2abcfb6"
 EXPECTED_CASES = ["storage_status_correction_c0", "storage_status_correction_c1",
                   "storage_status_correction_c2", "storage_status_correction_c3"]
 
