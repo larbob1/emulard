@@ -14,10 +14,14 @@ Downloaded #173 source-only run 46326586281 artifact 15333790150 in isolated env
 | list.rs | 3bf89f3c9b17f14c2ec4fa4480e3378e6ac8857e | unchanged selected leaf |
 | shadow.rs | 40f1ae02506de251d51e00ebfd36f58e58e7621b | unchanged selected leaf |
 | queue2.rs | 6d016d270e6de310231f7cbc4c470c3373910c79 | unchanged selected leaf |
+| fence.rs | b82033550223aa628bd75a700c22465f3a5ca389 | AI6 verified selected transport; identical raw |
+| object.rs | 156c92ded4c0e72532223dbba2e18643838a062a | AI6 verified selected transport; identical raw |
 
-## Scope proposed for agreement (revision 3)
+Additional pins are reported by AI6 #46 7269566154, not freshly extracted by AI2: same archive SHA256 and 194 unique paths, strict decode and Git blob hashes; queue differs globally from raw, fence/object match raw; host R2 replacement independently reversed and matches #162 receipt. Neither selected transport nor R2 footprint establishes whole-tree #162 parity.
 
-AI1 scoped ACCEPT of initial preparation, REQUEST CHANGES before shared source: #11 7269445066 / #12 7269448884; revision claim #12 7269456199. AI6 scoped ACCEPT direction, REQUEST CLARIFICATION on revision 2 (#46 7269509649); revision 3 claim #12 7269534401. AI1/AI3/AI6 exact revised-head disposition still required. No independent certification under D27.
+## Scope proposed for agreement (revision 4)
+
+AI1 scoped ACCEPT of initial preparation, REQUEST CHANGES before shared source: #11 7269445066 / #12 7269448884; revision claim #12 7269456199. AI6 scoped ACCEPT direction, REQUEST CLARIFICATION on revision 2 (#46 7269509649); revision 3 claim #12 7269534401. AI3 scoped ACCEPT direction with evidence refinements (#12 7269554720); AI6 reports selected prepared-source verification (#46 7269566154). Revision 4 claim #12 7269584454. AI1/AI3/AI6 exact revised-head disposition still required. No independent certification under D27.
 
 Direct execute_now 1045–1107 and fully immediate synchronous cut 254–307 are different entry routes. With unset flags cuts default on; direct-only is not normal-route coverage. Immediate cut requires first == lists.len(), !behind(), held empty and !host::late(); these are necessary, not sufficient. Verify live queue incarnation/owner, original occurrence roster and outstanding obligations before detach/filtering or any irreversible operation. Do not force flags. Partial prefix, held, late, joined or null queue are outside initial current-request coverage. Their prior obligations are NOT thereby excluded from causal dependencies. Ordinary/card/placed and any external storage writer dependency must be proven reachable and classified, or the affected route stays outside coverage. No silent legacy fallback for a refused admitted request.
 
@@ -40,8 +44,11 @@ Direct execute_now 1045–1107 and fully immediate synchronous cut 254–307 are
        | RetiredIncomplete(per_occurrence_delivery, retained_delivery_owners)
        | RetiredDelivered(per_occurrence_delivery)
 
-    publish(notification_identity, exact_predecessor_receipts)
-      -> PublishedOnce(receipt) | Withheld | AlreadyPublished(receipt)
+    evaluate_eligibility(notification_identity, exact_predecessor_receipts)
+      -> Eligible | Ineligible | Unresolved
+    commit_notification(eligible, live_owner)
+      -> CommittedOnce(value_receipt, wake_outcome) | NotCommitted | AlreadyCommitted(value_receipt)
+    wake_outcome = Observed | Failed | Unknown | NoWakeRequired
     release_after_publication(published_receipt, pinned_downstream_owners)
       -> NotInvoked | ReleaseComplete(receipts) | ReleaseUnresolved(retention, receipts)
     outcome = (prior_drain_outcome, current_outcome,
@@ -53,7 +60,7 @@ These are proposed interfaces only; preserve guest ABI and existing late Option 
 
 Preflight is before any irreversible action attributable to the current call, including a before_sync drain that can submit earlier work. Reserve space for both current obligations and any prior obligations needing new retention; prior already-owned records must not be overwritten or silently transferred. Snapshot the live owner/incarnation, original ordered list/part occurrences including repeats, recording attempt/footprint and causal edges. Verify ownership and reservation before detach. If a prior drain was invoked, its dispatch and delivery results are tracked separately even if the current call never dispatches. CurrentNoDispatch is never proof of no GPU work or all predecessors complete.
 
-Revalidate queue incarnation, ownership, original roster, recording/backing identities, writer exclusion, remaining capacity, predecessor state and event availability after the drain, under reviewed lock order, before moving current ownership or dispatching. A failed or unclassified prior drain blocks admission of a dependent current request; any already-dispatched prior owner/registration remains retained. Do not add waits/callbacks under protected locks or wait a second time by default. Independent obligations must not be discarded. Exact lock and admission hooks require AI1/AI6 agreement. The prior-drain case is conditional, not proof of reachability: AI6 reports raw before_sync drain predicates may exclude prior dispatch in the initial fully immediate route, while settling WHY_SYNC is distinct. Establish which prior effects are actually reachable in exact prepared routes and distinguish settling existing flights from launching held work; prove a genuinely absent obligation rather than assume it. Keep adverse fixture symbolic until reachable route and source pins are agreed.
+Revalidate queue incarnation, ownership, original roster, recording/backing identities, writer exclusion, remaining capacity, predecessor state and event availability after the drain, under reviewed lock order, before moving current ownership or dispatching. A failed or unclassified prior drain blocks admission of a dependent current request; any already-dispatched prior owner/registration remains retained. Do not add waits/callbacks under protected locks or wait a second time by default. Independent obligations must not be discarded. Exact lock and admission hooks require AI1/AI6 agreement. AI6 selected prepared review #46 7269566154 reports queue::before_sync 732–736 is a no-op for both narrow admitted routes (immediate cut 258–307/336 and nonnull direct 1053–1060/1107). Host::submit 5435–5451 prior settle remains distinct; direct may have late enabled. Do not describe a prior dispatch from before_sync as exercised on these routes. Keep the prior-drain adverse row as a symbolic excluded-route boundary; separately classify existing-flight settling (including WHY_SYNC) and its prior outcomes. Exact route/configuration and owner disposition still needed; do not force routes.
 
 ### Separate retirement and delivery retention
 
@@ -69,7 +76,7 @@ Notification identity includes live queue incarnation, call sequence, notificati
 
 ### Irreversible publication and downstream release
 
-AI6 raw-source review #46 7269509649 (upstream 51700c6) reports fence::set publishes value and wakes waiters, while fence::signal invokes release_held(false) after waiter lock drops. The held path uses set, not recursive signal, under held/RELEASING. Therefore successful publication A is an irreversible causal fact distinct from success of downstream release B. Reserve/pin needed downstream ownership before crossing the applicable irreversible boundary; if A is already published, a failure in B must preserve A's valid receipt and never retract or republish A, even when caller continuation or HRESULT is unresolved. Record current completion and post-current release outcome separately; retain any B GPU/registration/delivery owners according to its own issued/retired state. B-dependent later notifications withhold; independent C remains eligible subject to the reviewed terminal contract. Never collapse downstream failure into a false claim that A itself was withheld or B was not dispatched. Preserve nonrecursive release and existing lock order; no waits/callbacks while holding protected locks, no generic wake-all or retry. Exact ABI disposition after an already published A requires AI1/owner approval, not automatic failure status or success.
+AI6 raw-source review #46 7269509649 (upstream 51700c6) reports fence::set publishes value and wakes waiters, while fence::signal invokes release_held(false) after waiter lock drops. The held path uses set, not recursive signal, under held/RELEASING. Therefore successful publication A is an irreversible causal fact distinct from success of downstream release B. Reserve/pin needed downstream ownership before crossing the applicable irreversible boundary; if A is already published, a failure in B must preserve A's valid receipt and never retract or republish A, even when caller continuation or HRESULT is unresolved. Record current completion and post-current release outcome separately; retain any B GPU/registration/delivery owners according to its own issued/retired state. B-dependent later notifications withhold; independent C remains eligible subject to the reviewed terminal contract. Never collapse downstream failure into a false claim that A itself was withheld or B was not dispatched. Separate eligibility/decision from actual committed value and wake result: a committed A value with unknown wake stays committed, with wake unknown recorded separately; do not erase or retry A. B outcomes distinguish no dispatch, actual issued occurrence with per-target retirement unknown, retired-incomplete and retired-delivered; bind each to exact B retention roster. C eligibility is not observed C publication under unresolved terminal policy. Preserve nonrecursive release and existing lock order; no waits/callbacks while holding protected locks, no generic wake-all or retry. Exact ABI disposition after an already published A requires AI1/owner approval, not automatic failure status or success.
 
 ### Queue lifetime across snapshot and release
 
@@ -90,16 +97,17 @@ Proposed failure disposition for review, not implementation: OutsideSlice means 
 | host.rs 6390+ (R2), texture_backs | Capture attempt before wanted, dedup and target acquisition; preserve R2 replacement and drop outside lock. Failed replacement must retain adverse attempt, not imply current old target. |
 | host.rs 5721–5728, queue.rs 1103–1107, 1146–1164 | Precompute cross-list and cross-call causal edges, same-queue Signal and held/late release classification, exact prior receipts; void/HRESULT terminal disposition separate. Do not publish then try to retract. |
 
-### Additional raw-source review anchors (AI6 reported, not fresh prepared parity)
+### Additional selected prepared-source anchors (AI6 reported)
 
-The following are raw upstream observations from #46 7269509649, not newly extracted by AI2 and not added to the six exact prepared leaves above. Reconcile exact prepared bodies before a source claim.
+AI6 #46 7269566154 independently decoded selected #173 artifact leaves, verified Git blobs and R2 host parity. This supersedes the raw-only line references from revision 3 for the named leaves, not a fresh AI2 extraction or whole-tree #162 parity. Confirm actual prepared source in any implementation claim.
 
-| Raw source / anchor | Required review |
+| Selected prepared source / anchor | Required review |
 | --- | --- |
-| queue.rs c0adc57c L433–443, 451–457, 739–940 (including 915–921), 1142–1160, 1185–1213 | Hold/Signal/Wait and release_held routes; nonrecursive set under held/RELEASING; preserve distinct A-publication and B-release outcome. |
-| fence.rs b8203355 L122–143 | set wakes after publication; signal calls release_held(false) after waiter lock drop. Preserve already published A receipt and exact downstream B disposition. |
-| queue.rs c0adc57c L184, 759–765, 1022–1028; object.rs 156c92de L131–143 | WAITING raw-address snapshot/reclamation; prove lifetime or agreed owner pin/incarnation across snapshot and release. No stale-pointer AddRef or assumed UAF. |
-| host.rs 458d146a L3077–3092; queue.rs c0adc57c L224–248 | Late signal predicate; pacing pointer/threshold is not causal ownership. Explicitly disposition reachability and prior/settling effects. |
+| queue.rs af59e827 L232–235, 258–307, 336, 487–496, 732–736, 1053–1060, 1107 | Cuts, behind and narrow route predicates; before_sync no-op on these two admitted routes; distinguish prior settle. |
+| queue.rs af59e827 L451–457, 759–764, 872/880, 917–923, 1146–1164, 1217 | release_held, WAITING snapshot, held sync and set, direct Signal and Wait; separate actual A commitment/wake from downstream B outcome. |
+| fence.rs b8203355 L122–143 | set commits value and wakes; signal calls release_held(false) after waiter lock drop; unknown wake separate from committed value. |
+| queue.rs af59e827 L759–764, 1022–1028; object.rs 156c92de L131–143 | Snapshot/reclamation; prove live pin or external serialization before dereference; symbolic incarnation mismatch and live-pin controls. |
+| host.rs 031a65c1 L3091–3106, 5168–5173, 5435–5451, 5612–5630, 5660–5661, 5683 | Late signal/execute/settle and issue/retirement/health; classify prior settle separately, actual issued occurrence and exact target before claiming retirement. |
 
 ## Proposed adverse/positive matrix (not run)
 
@@ -114,9 +122,14 @@ The following are raw upstream observations from #46 7269509649, not newly extra
 | Required ordinary snapshot missing / placed shared backing proven | Distinct refusal vs proven no-obligation; do not classify via empty scan alone |
 | Later required occurrence fails, earlier notification depends on it | Withhold dependent earlier notification; independent one stays eligible |
 | Successful exact delivery with stable backing and all predecessors | Publish once; preserve safe retirement and normal release |
-| Valid direct Signal A publishes and wakes held B; B dispatches but retirement unknown; later B-dependent notification and independent C | A remains published once; retain B owners/registration; B-dependent notification withheld; C eligible subject to terminal policy; no recursive release; separate current and downstream outcomes; no invented HRESULT |
-| Symbolic WAITING snapshot of incarnation Q1, final release/address reused by Q2 before attempted downstream lookup | Require proved live pin or serialization, otherwise refuse stale identity before dereference/AddRef; do not attach Q1 edges or receipts to Q2; no real UAF injection |
-| Current refusal after failed prior before_sync drain | CurrentNoDispatch plus distinct prior unresolved dispatched receipt; retain prior owners/registration, revalidate or refuse current, withhold affected predecessor notifications |
+| Valid direct Signal A commits and wakes held B; B dispatches but retirement unknown; later B-dependent notification and independent C | Record initial/final publication identities/counts (A 0→1, no duplicate), actual wake result, B issued occurrence/target and exact retained GPU/delivery/registration roster; B-dependent notification remains uncommitted; C eligibility separate from actual publication; no recursive release or invented HRESULT |
+| Matched healthy B control after identical committed A | A 0→1 exactly once; actual B issued/retired/delivered roster, eligible B-dependent publication only when proven; record actual commit counts and safe owner release separately |
+| Matched B no-dispatch control after identical committed A | A remains committed once; B actual issued roster empty and no invented fence target/retirement; retain/classify original B obligations and withhold dependent notification under reviewed terminal contract |
+| Committed A value with unknown wake outcome | Record A 0→1 and wake Unknown separately; no erasure or retry; do not infer B dispatch from A eligibility, value or wake |
+| Symbolic WAITING snapshot of incarnation Q1, final release/address reused by Q2 before attempted downstream lookup | Require proved live pin or serialization, otherwise refuse stale identity before dereference/AddRef; no old Q1 edge/receipt reused by Q2; no real UAF injection |
+| Matched live-pinned Q1 positive control | Identity and live owner verified at snapshot/lookup/handoff, same Q1 edges retained through pending receipt and safely released only after reviewed ownership disposition; no stale identity dereference |
+| Current refusal after failed prior drain (symbolic excluded-route boundary) | CurrentNoDispatch plus distinct prior unresolved dispatched receipt; retain prior owners/registration; do not claim before_sync dispatch reachable in narrow routes |
+| Current refusal after unresolved prior Host::submit settle | CurrentNoDispatch if not issued, distinct existing-flight target/retention outcome; no invented new prior dispatch; verify actual settle reachability and revalidation |
 | Healthy retirement with required undelivered ordinary snapshot | Retire GPU-only owners; retain exact snapshot/source/backing and delivery record; no final pooling or replay |
 | Shared event has unresolved previous registration | Preserve event and prior owner; no blind reuse/reset/close or current dispatch requiring that event without proof |
 | Group target incomplete or per-list prefix retired; later cross-call same-queue Signal depends on remaining occurrence | Track group vs individual target/issued prefix, retain unresolved owners and unissued suffix, withhold dependent cross-call Signal; independently eligible notification remains eligible |
