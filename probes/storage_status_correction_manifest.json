@@ -1,0 +1,154 @@
+{
+  "schema": "storage-correction-reference-v1",
+  "scope": "C0-C3 draft only; C4-C10 unimplemented; no production policy",
+  "upstream": "51700c6d43a3507fa65e50fe4bb64074ce706cd4",
+  "raw": "5fe9aba9aa336dcaace3c21e72040de4efb1e0dd",
+  "prepared": "bee5b9d71cb8f11c060b798485bd8e68391b36bd",
+  "postimage": "6b4940e27c67463a26e11f57a8ce2f7d2a0442ab",
+  "fixture": "bff4e00db4362c4bf01659fdb873c2bd7050a815",
+  "builder": "31bc201ad006b304542e8b03405c1a9090d76804",
+  "worker": "1fae3ab50c31ed8a3d77bf4cd063d5d8aca66d37",
+  "cases": [
+    "storage_status_correction_c0",
+    "storage_status_correction_c1",
+    "storage_status_correction_c2",
+    "storage_status_correction_c3"
+  ],
+  "edits": [
+    {
+      "name": "collections",
+      "before": "use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};",
+      "after": "use std::collections::{BTreeMap, HashMap, VecDeque};"
+    },
+    {
+      "name": "reference_types_and_lane",
+      "before": "/// A queue's requests in the scheduler.\nstruct Lane {\n    class: usize,\n    capacity: usize,\n    /// Bytes started, for round robin among the lanes of a class.\n    clock: u64,\n    /// Enqueued, not yet submitted.\n    unsubmitted: Vec<Command>,\n    /// Left out when the queue submitted itself, until the title's Submit:\n    /// reads into physical pages and the status entries behind them.\n    held: Vec<Command>,\n    /// Submitted, by sequence number: reads not started, status entries\n    /// not written, reads running, and failures not yet reported.\n    reads: VecDeque<(u64, Request)>,\n    statuses: VecDeque<(u64, Status)>,\n    running: BTreeSet<u64>,\n    failures: BTreeMap<u64, HRESULT>,\n    closed: bool,\n}",
+      "after": "// Disposable correctness reference, not a production layout or allocation policy.\n// The same slot stays occupied until its one admitted read is finished or discarded.\n#[derive(Clone, Copy)]\nstruct ReferenceRead {\n    interval: usize,\n}\n\n#[derive(Clone, Copy)]\nstruct ReferenceInterval {\n    submitted: bool,\n    // Earliest admission-order failure and number of still-live predecessors.\n    failure: Option<(HRESULT, usize)>,\n}\n\nstruct ReferenceCommand {\n    command: Command,\n    slot: usize, // read slot or sealed interval slot, according to command\n}\n\n/// A queue's requests in the scheduler.\nstruct Lane {\n    class: usize,\n    capacity: usize,\n    /// Bytes started, for round robin among the lanes of a class.\n    clock: u64,\n    unsubmitted: Vec<ReferenceCommand>,\n    held: Vec<ReferenceCommand>,\n    // Dispatch order is unchanged; the extra slot is logical admission identity.\n    reads: VecDeque<(u64, Request, usize)>,\n    statuses: VecDeque<(u64, Status, usize)>,\n    running: BTreeMap<u64, usize>,\n    reference_reads: Vec<Option<ReferenceRead>>,\n    reference_order: Vec<usize>,\n    reference_intervals: Vec<Option<ReferenceInterval>>,\n    reference_interval_order: VecDeque<usize>,\n    #[cfg(test)]\n    reference_publications: Option<Vec<(u32, HRESULT, u32, u32)>>,\n    closed: bool,\n}"
+    },
+    {
+      "name": "job_slot",
+      "before": "struct Job {\n    lane: u64,\n    seq: u64,\n    request: Request,\n    staging: u64,\n}",
+      "after": "struct Job {\n    lane: u64,\n    seq: u64,\n    request: Request,\n    staging: u64,\n    reference_slot: usize,\n}"
+    },
+    {
+      "name": "worker_finish_and_count",
+      "before": "        lanes.finish(&job, result);\n        lanes.count(&job, started);",
+      "after": "        let destination_size = job.request.destination_size;\n        let options = job.request.options;\n        lanes.finish(job, result);\n        lanes.count(destination_size, options, started);"
+    },
+    {
+      "name": "count_snapshot",
+      "before": "    fn count(&mut self, job: &Job, started: std::time::Instant) {\n        let (requests, bytes, busy) = &mut self.done;\n        *requests += 1;\n        *bytes += u64::from(job.request.destination_size);\n        *busy += started.elapsed();\n        #[cfg(windows)]\n        {\n            use victory_gpu::framelog::{T, add};\n            add(T::DiskReads, 1);\n            add(T::DiskBytes, u64::from(job.request.destination_size));\n            add(T::DiskUs, started.elapsed().as_micros() as u64);\n        }\n        if job.request.options & BCPACK != 0 {\n            self.bcpack.0 += u64::from(job.request.destination_size);\n            self.bcpack.1 += started.elapsed();\n        }\n        let since = *self.since.get_or_insert(started);\n        let elapsed = since.elapsed();\n        if elapsed.as_secs() >= 5 {\n            let waiting: usize = self.lanes.values().map(|l| l.reads.len()).sum();\n            let reading = READING.swap(0, Ordering::Relaxed) as f64 / 1e9;\n            tracing::debug!(\n                requests = *requests,\n                mb_per_s = format_args!(\"{:.1}\", *bytes as f64 / elapsed.as_secs_f64() / 1e6),\n                busy_workers = format_args!(\"{:.2}\", busy.as_secs_f64() / elapsed.as_secs_f64()),\n                reading_workers = format_args!(\"{:.2}\", reading / elapsed.as_secs_f64()),\n                staging_waits = std::mem::take(&mut self.refused),\n                bcpack_mb = self.bcpack.0 / 1_000_000,\n                bcpack_workers = format_args!(\"{:.2}\", self.bcpack.1.as_secs_f64() / elapsed.as_secs_f64()),\n                waiting,\n                \"dstorage: last {:.1} s\",\n                elapsed.as_secs_f64()\n            );\n            self.done = Default::default();\n            self.bcpack = Default::default();\n            self.since = None;\n        }\n    }\n\n",
+      "after": "    fn count(&mut self, destination_size: u32, options: u64, started: std::time::Instant) {\n        let (requests, bytes, busy) = &mut self.done;\n        *requests += 1;\n        *bytes += u64::from(destination_size);\n        *busy += started.elapsed();\n        #[cfg(windows)]\n        {\n            use victory_gpu::framelog::{T, add};\n            add(T::DiskReads, 1);\n            add(T::DiskBytes, u64::from(destination_size));\n            add(T::DiskUs, started.elapsed().as_micros() as u64);\n        }\n        if options & BCPACK != 0 {\n            self.bcpack.0 += u64::from(destination_size);\n            self.bcpack.1 += started.elapsed();\n        }\n        let since = *self.since.get_or_insert(started);\n        let elapsed = since.elapsed();\n        if elapsed.as_secs() >= 5 {\n            let waiting: usize = self.lanes.values().map(|l| l.reads.len()).sum();\n            let reading = READING.swap(0, Ordering::Relaxed) as f64 / 1e9;\n            tracing::debug!(\n                requests = *requests,\n                mb_per_s = format_args!(\"{:.1}\", *bytes as f64 / elapsed.as_secs_f64() / 1e6),\n                busy_workers = format_args!(\"{:.2}\", busy.as_secs_f64() / elapsed.as_secs_f64()),\n                reading_workers = format_args!(\"{:.2}\", reading / elapsed.as_secs_f64()),\n                staging_waits = std::mem::take(&mut self.refused),\n                bcpack_mb = self.bcpack.0 / 1_000_000,\n                bcpack_workers = format_args!(\"{:.2}\", self.bcpack.1.as_secs_f64() / elapsed.as_secs_f64()),\n                waiting,\n                \"dstorage: last {:.1} s\",\n                elapsed.as_secs_f64()\n            );\n            self.done = Default::default();\n            self.bcpack = Default::default();\n            self.since = None;\n        }\n    }\n\n"
+    },
+    {
+      "name": "start_slot",
+      "before": "        let &(seq, request) = lane.reads.front()?;",
+      "after": "        let &(seq, request, reference_slot) = lane.reads.front()?;"
+    },
+    {
+      "name": "start_running",
+      "before": "        lane.reads.pop_front();\n        lane.running.insert(seq);",
+      "after": "        lane.reads.pop_front();\n        assert!(lane.running.insert(seq, reference_slot).is_none());"
+    },
+    {
+      "name": "start_job",
+      "before": "        Some(Job {\n            lane: id,\n            seq,\n            request,\n            staging,\n        })",
+      "after": "        Some(Job {\n            lane: id,\n            seq,\n            request,\n            staging,\n            reference_slot,\n        })"
+    },
+    {
+      "name": "finish_owned",
+      "before": "    fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {\n        self.staged -= job.staging;\n        if let Some(lane) = self.lanes.get_mut(&job.lane) {\n            lane.running.remove(&job.seq);\n            if let Err(hr) = result {\n                lane.failures.insert(job.seq, hr);\n            }\n            lane.flush();\n        }\n    }",
+      "after": "    fn finish(&mut self, job: Job, result: Result<(), HRESULT>) {\n        // Reference-only invariants: a live owned Job must match its running\n        // slot before any staging charge is released. No duplicate real finish.\n        let lane = self.lanes.get_mut(&job.lane).expect(\"owned job lane\");\n        assert_eq!(lane.running.get(&job.seq), Some(&job.reference_slot));\n        assert!(lane.reference_reads[job.reference_slot].is_some());\n        assert!(self.staged >= job.staging);\n        assert_eq!(job.staging, staging_bytes(&job.request));\n        lane.running.remove(&job.seq);\n        self.staged -= job.staging;\n        lane.reference_finish(job.reference_slot, result);\n        lane.flush();\n    }"
+    },
+    {
+      "name": "promotion_hold",
+      "before": "                && match &command {\n                    Command::Read(r) => r.options & PAGE_DESTINATION != 0,\n                    Command::Status(_) => !lane.held.is_empty(),\n                };",
+      "after": "                && match &command.command {\n                    Command::Read(r) => r.options & PAGE_DESTINATION != 0,\n                    Command::Status(_) => !lane.held.is_empty(),\n                };"
+    },
+    {
+      "name": "promotion_slot",
+      "before": "            match command {\n                Command::Read(request) => lane.reads.push_back((seq, request)),\n                Command::Status(status) => lane.statuses.push_back((seq, status)),\n            }",
+      "after": "            match command.command {\n                Command::Read(request) => lane.reads.push_back((seq, request, command.slot)),\n                Command::Status(status) => {\n                    let interval = lane.reference_intervals[command.slot].as_mut().unwrap();\n                    assert!(!interval.submitted);\n                    interval.submitted = true;\n                    lane.statuses.push_back((seq, status, command.slot));\n                }\n            }"
+    },
+    {
+      "name": "lane_constructor",
+      "before": "    fn new(priority: i8, capacity: u16) -> Lane {\n        Lane {\n            class: priority.clamp(-1, 1).wrapping_add(1) as usize,\n            capacity: usize::from(capacity),\n            clock: 0,\n            unsubmitted: Vec::new(),\n            held: Vec::new(),\n            reads: VecDeque::new(),\n            statuses: VecDeque::new(),\n            running: BTreeSet::new(),\n            failures: BTreeMap::new(),\n            closed: false,\n        }\n    }",
+      "after": "    fn new(priority: i8, capacity: u16) -> Lane {\n        // Bounded reference pools only. C8 fallible reserve/factory policy\n        // is deliberately excluded from this draft.\n        let c = usize::from(capacity).max(2);\n        let mut reference_intervals = vec![None; c];\n        reference_intervals[0] = Some(ReferenceInterval { submitted: false, failure: None });\n        let mut reference_interval_order = VecDeque::with_capacity(c);\n        reference_interval_order.push_back(0);\n        Lane {\n            class: priority.clamp(-1, 1).wrapping_add(1) as usize,\n            capacity: usize::from(capacity),\n            clock: 0,\n            unsubmitted: Vec::new(),\n            held: Vec::new(),\n            reads: VecDeque::new(),\n            statuses: VecDeque::new(),\n            running: BTreeMap::new(),\n            reference_reads: vec![None; c - 1],\n            reference_order: Vec::with_capacity(c - 1),\n            reference_intervals,\n            reference_interval_order,\n            #[cfg(test)]\n            reference_publications: None,\n            closed: false,\n        }\n    }\n\n    fn reference_admit(&mut self, command: Command) {\n        assert!(!self.closed);\n        assert!(self.entries() < self.capacity.max(2) - 1);\n        let tail = *self.reference_interval_order.back().unwrap();\n        let slot = match &command {\n            Command::Read(_) => {\n                let slot = self.reference_reads.iter().position(Option::is_none).unwrap();\n                self.reference_reads[slot] = Some(ReferenceRead { interval: tail });\n                self.reference_order.push(slot);\n                slot\n            }\n            Command::Status(_) => {\n                let next = self.reference_intervals.iter().position(Option::is_none).unwrap();\n                self.reference_intervals[next] = Some(ReferenceInterval { submitted: false, failure: None });\n                self.reference_interval_order.push_back(next);\n                tail\n            }\n        };\n        self.unsubmitted.push(ReferenceCommand { command, slot });\n    }\n\n    fn reference_finish(&mut self, slot: usize, result: Result<(), HRESULT>) {\n        let read = self.reference_reads[slot].expect(\"live reference read\");\n        let position = self.reference_order.iter().position(|&s| s == slot).unwrap();\n        if !self.closed {\n            let predecessors = self.reference_order[..position].iter()\n                .filter(|&&s| self.reference_reads[s].unwrap().interval == read.interval)\n                .count();\n            let interval = self.reference_intervals[read.interval].as_mut().unwrap();\n            match (interval.failure, result) {\n                (None, Err(hr)) => interval.failure = Some((hr, predecessors)),\n                (Some((_, frontier)), Err(hr)) if predecessors < frontier => {\n                    interval.failure = Some((hr, predecessors));\n                }\n                (Some((hr, frontier)), _) if predecessors < frontier => {\n                    interval.failure = Some((hr, frontier - 1));\n                }\n                _ => {}\n            }\n        }\n        self.reference_order.remove(position);\n        self.reference_reads[slot] = None;\n    }\n\n    fn reference_discard_nonrunning(&mut self) {\n        // Closed lanes never publish. Keep only actual worker owners until\n        // drain; interval summaries remain inaccessible until lane removal.\n        let running = &self.running;\n        self.reference_order.retain(|slot| running.values().any(|s| s == slot));\n        for (slot, read) in self.reference_reads.iter_mut().enumerate() {\n            if !running.values().any(|&s| s == slot) {\n                *read = None;\n            }\n        }\n    }"
+    },
+    {
+      "name": "flush_logical",
+      "before": "    /// Writes the status entries whose earlier reads have all finished.\n    fn flush(&mut self) {\n        while let Some(&(seq, _)) = self.statuses.front() {\n            let waiting = self.reads.front().map(|r| r.0);\n            if waiting.into_iter().chain(self.running.first().copied()).any(|s| s < seq) {\n                return;\n            }\n            let Some((_, status)) = self.statuses.pop_front() else {\n                return;\n            };\n            let later = self.failures.split_off(&seq);\n            let first = std::mem::replace(&mut self.failures, later)\n                .into_values()\n                .next();\n            status\n                .entry()\n                .store(first.unwrap_or(S_OK), Ordering::Release);\n        }\n    }",
+      "after": "    /// Publish only the submitted front logical interval with no live reads.\n    fn flush(&mut self) {\n        if self.closed {\n            return;\n        }\n        while self.reference_interval_order.len() > 1 {\n            let slot = *self.reference_interval_order.front().unwrap();\n            let interval = self.reference_intervals[slot].unwrap();\n            if !interval.submitted || self.reference_order.iter()\n                .any(|&s| self.reference_reads[s].unwrap().interval == slot)\n            {\n                return;\n            }\n            let (_, status, marker_slot) = self.statuses.pop_front().expect(\"submitted marker\");\n            assert_eq!(marker_slot, slot);\n            assert!(interval.failure.is_none_or(|(_, frontier)| frontier == 0));\n            let hr = interval.failure.map_or(S_OK, |(hr, _)| hr);\n            status.entry().store(hr, Ordering::Release);\n            // Optional, pre-reserved private scheduler-only test observer.\n            // Only C0–C3 enables it, with an exclusive observer array ref.\n            #[cfg(test)]\n            if let Some(events) = self.reference_publications.as_mut() {\n                assert!(events.len() < events.capacity());\n                let array = status.array;\n                let index = status.index;\n                let before = unsafe { &*array }.refs.load(Ordering::Acquire);\n                assert!(before >= 2);\n                drop(status);\n                // SAFETY: these fixtures retain the sole external observer\n                // reference and use no worker or concurrent array release.\n                let after = unsafe { &*array }.refs.load(Ordering::Acquire);\n                events.push((index, hr, before, after));\n            } else {\n                drop(status);\n            }\n            #[cfg(not(test))]\n            drop(status);\n            self.reference_interval_order.pop_front();\n            self.reference_intervals[slot] = None;\n        }\n    }"
+    },
+    {
+      "name": "close_reference_discard",
+      "before": "    lane.statuses.clear(); // releases their arrays\n    while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {",
+      "after": "    lane.statuses.clear(); // releases their arrays\n    lane.reference_discard_nonrunning();\n    while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {"
+    },
+    {
+      "name": "public_admission",
+      "before": "    lane.unsubmitted.push(command);\n    if lane.unsubmitted.len() >= (lane.capacity / 2).max(1) {",
+      "after": "    lane.reference_admit(command);\n    if lane.unsubmitted.len() >= (lane.capacity / 2).max(1) {"
+    },
+    {
+      "name": "test_manual_read",
+      "before": "        lane.unsubmitted.push(Command::Read(r));",
+      "after": "        lane.reference_admit(Command::Read(r));"
+    },
+    {
+      "name": "test_fairness_owned",
+      "before": "            l.finish(&job, Ok(()));",
+      "after": "            l.finish(job, Ok(()));"
+    },
+    {
+      "name": "test_staging_first",
+      "before": "        l.finish(&first, Ok(()));",
+      "after": "        l.finish(first, Ok(()));"
+    },
+    {
+      "name": "test_staging_second_and_cleanup",
+      "before": "        l.finish(&second, Ok(()));\n        assert!(l.start().is_some());",
+      "after": "        l.finish(second, Ok(()));\n        let oversized = l.start();\n        assert!(oversized.is_some());\n        // Preserve the original observation before controlled local cleanup:\n        // the zero-charge raw job is still active when oversized starts.\n        l.finish(raw, Ok(()));\n        l.finish(oversized.unwrap(), Ok(()));\n        assert_eq!(l.staged, 0);"
+    },
+    {
+      "name": "test_marker0",
+      "before": "        l.lanes.get_mut(&0).unwrap().unsubmitted.push(status(0));",
+      "after": "        l.lanes.get_mut(&0).unwrap().reference_admit(status(0));"
+    },
+    {
+      "name": "test_marker1",
+      "before": "        l.lanes.get_mut(&0).unwrap().unsubmitted.push(status(1));",
+      "after": "        l.lanes.get_mut(&0).unwrap().reference_admit(status(1));"
+    },
+    {
+      "name": "test_owned_order",
+      "before": "        let jobs: Vec<Job> = (0..3).map(|_| l.start().unwrap()).collect();\n        // The last read and the first finish; the second then fails.\n        l.finish(&jobs[2], Ok(()));\n        l.finish(&jobs[0], Ok(()));",
+      "after": "        let first = l.start().unwrap();\n        let second = l.start().unwrap();\n        let last = l.start().unwrap();\n        // The last read and the first finish; the second then fails.\n        l.finish(last, Ok(()));\n        l.finish(first, Ok(()));"
+    },
+    {
+      "name": "test_owned_error",
+      "before": "        l.finish(&jobs[1], Err(INVALID_DATA));",
+      "after": "        l.finish(second, Err(INVALID_DATA));"
+    },
+    {
+      "name": "test_page_marker",
+      "before": "        l.lanes.get_mut(&0).unwrap().unsubmitted.push(Command::Status(Status { array, index: 0 }));",
+      "after": "        l.lanes.get_mut(&0).unwrap().reference_admit(Command::Status(Status { array, index: 0 }));"
+    },
+    {
+      "name": "test_page_plain",
+      "before": "        l.finish(&plain, Ok(()));",
+      "after": "        l.finish(plain, Ok(()));"
+    },
+    {
+      "name": "test_page_paged",
+      "before": "        l.finish(&paged, Ok(()));",
+      "after": "        l.finish(paged, Ok(()));"
+    },
+    {
+      "name": "insert_fixture",
+      "before": "    #[test]\n    fn a_queue_that_submits_itself_holds_reads_into_pages() {",
+      "insert_fixture": true
+    }
+  ]
+}
