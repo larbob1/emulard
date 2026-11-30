@@ -1,0 +1,38 @@
+# P18/P24 — pending worker cancellation and incarnation fixture proposal
+
+Status: DESIGN ONLY; no executable fixture, production patch, native registration or activation. AI1 disposition #46 comment 7270352605 / #11 comment 7270353130; AI6 claim 7270366747. D27 consolidated review; D34 repository-only work. Base 08472987ffee011796d48d7c90114439a6a68908, upstream fxceless/victory-fork 51700c6d43a3507fa65e50fe4bb64074ce706cd4. Raw xasync.rs blob 068d75f2a8a50b7a4f0ec7a45e9c849c657bcde1, xgameui.rs blob 9882b2eac4d48bd9c8520510f9d3db8baa2296d9. No assumption of prepared-source parity; pin actual prepared preimage separately before writing any seam.
+
+## Source obligations
+- xasync.rs 470–523: CALLS keyed by block address, Arc<Call> lifetime distinct from provider context, release removes by address and invokes OP_CLEANUP after releasing map mutex.
+- 525–555 begin inserts call, then invokes provider; 584–620 complete reacquires by block address, first-completion lock, cleanup before status for failure/zero size, notification and completion task after publication.
+- 649–654 cancel captures Call then invokes provider and completes by block address. 656–691 get result invokes provider then releases by address.
+- 758–809 pending_with worker copies raw state and block addresses. Cleanup destroys boxed Data; cancel is not handled by its provider. A worker returning bytes after cancellation can reach a dead Data access; an error path can still reach address-based completion.
+- xgameui.rs 54–79 uses pending_with, but no UI or title is needed in this fixture.
+- 559–569 scheduled work address lookup is a separate scope, not an implementation target here.
+
+## Safe baseline observation design
+No deliberate invalid pointer access. Use a fixture-only sidecar owned by the test and worker, independent of Data, Call, and AsyncBlock, with a unique test incarnation, counters, barrier channels and bounded acknowledgement. Install a per-test hook before worker state access (the Ok path immediately before L784) and before completion lookup (both outcomes immediately before L787); intercept the attempt and return from the worker when observing a retired old generation. This is a *controlled refusal*; record that the baseline would proceed, never claim an actual UAF or that the baseline safely retired on its own. Instrument cleanup entry, actual data drop completion, result publication, callback entry/exit, and worker return separately. Any hook in cleanup records without re-entering the API or waiting while the done lock is held. No fixture lock held over guest/provider callbacks, queue dispatch or waits. Sidecar contains no dereferenceable retired pointer; exact slot identity is a test label, not a proof of allocator reuse.
+
+Use a fresh process per case with manual work/completion queue, or explicitly isolated immediate completion for the callback-reuse case. Keep block backing, queue handles, and all instrumentation live until worker retirement is acknowledged; never actually deallocate/reallocate the block while old work can access it. Use barriers/channels for worker-entered, cancel-returned, cleanup/drop and worker-release; timeouts are watchdogs only, not causal ordering. Ensure every exit opens the work barrier and collects worker retirement; if a detached worker cannot be joined or its exit established, mark the case incomplete and fail the disposable process. Do not alter process queue, scheduler, or production defaults. Reuse only the same valid test slot after the first completion callback finishes (or within callback if documented/approved); no simultaneous ordinary API calls on same block assumed valid. Check exact API contract before adding overlapping-provider or callback-driven reuse cases.
+
+## Candidate comparison matrix (unrun)
+| Case | Forced ordering | Baseline safe observation | Candidate required evidence |
+|---|---|---|---|
+| N1 | normal nonempty bytes, then get result | no interception; success and expected bytes | one completion, one result, one logical cleanup and physical drop, no duplicate callback |
+| N2 | normal error | no interception; expected error | one error publication/cleanup/callback; worker retires |
+| N3 | normal zero-length success | no interception | no payload, one cleanup/callback, stable success |
+| C1 | worker entered; cancel returns; cleanup/drop confirmed; worker produces bytes | pre-deref attempt recorded and suppressed | abort published once; no post-retirement unsafe Data use, no late publication, exact worker retire and physical drop |
+| C2 | same as C1 but worker returns error | pre-completion attempt recorded and suppressed | old incarnation cannot publish twice; same abort/retire counts |
+| C3 | successful result taken before cancel | no interception | cancel has no effect; status/bytes receipt unchanged; no extra provider cleanup/callback |
+| C4 | normal successful completion before cancel, result still present | characterize provider cancel and first-result behavior, not a blanket oracle | preserve approved provider-dependent cancellation contract; first status and valid payload preserved |
+| R1 | abort and old callback end; new call in same live slot; old worker returns bytes | intercept old generation before state access | new pending status, new state/callback/cleanup untouched until its own explicit completion |
+| R2 | same R1 with worker returning error | intercept old generation before completion lookup | new call remains pending; old owner cannot remove or publish for new |
+| R3 | callback initiates next call, if API contract permits | separate guarded case; no stale pointer access | exact old/new result and cleanup identities, no cross-generation effect |
+
+Separate success-result retrieval from completion notification; a provider cleanup can occur before callback. For each case record exact old/new call identity, barrier events, status/size/bytes (where relevant), provider operation counts, logical removal/cleanup count, physical drop count, callback count, worker-return receipt, and any suppressed attempted effect. Require no cross-case globals without fresh-process isolation, no raw addresses or external/title data in receipts. A candidate may hold Data until worker exit even after logical cleanup: assert eventual exact physical drop after all owners retire, not premature drop at cancel. No assumption that retaining Data alone protects block identity.
+
+## Candidate design constraints (not approval)
+Separate operation incarnation from address, hold an owned worker state until retirement, and use reviewed exact-incarnation publication/removal authorization before block access. A stale return may be discarded without touching replacement call. Preserve first completion, normal result semantics, provider cancellation contract, callback ownership and ABI. No lock across arbitrary provider/work/callback, unbounded wait for dialog, production policy change, or broad address-map rewrite inferred from this proposal. A safe observation of baseline and a candidate fix require separate receipts; passing an instrumented refusal is not passing uninstrumented behavior.
+
+## Review and execution boundaries
+AI1 reviews exact prepared preimage/anchors, scope and contract; AI3 reviews test oracle, watchdog, fresh-process isolation and receipt discrimination; D27 review is consolidated, not independent certification. No execution yet, no native registration or activation, no production source inclusion, no local/title/UI access, no merge. Existing seven xasync tests remain regression obligations, not proof of these scenarios. Any eventual build/CI changes remain coordinator-owned and exact separately authorized. No new gameplay gate or performance claim.
