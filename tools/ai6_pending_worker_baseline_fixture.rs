@@ -30,6 +30,9 @@ mod ai6_pending_worker_baseline {
     const UNEXPECTED_SUPPRESSION: usize = 15;
     const DISPATCH_TRUE: usize = 16;
     const DISPATCH_EMPTY: usize = 17;
+    pub(super) const REGISTRY_REMOVED: usize = 18;
+    pub(super) const CANCEL_PROVIDER: usize = 19;
+    const WORKER_JOINED: usize = 20;
 
     // Reservation is not publication: zero is uncommitted. Readers only
     // sample after confirmed worker join and caller-driven dispatch.
@@ -63,11 +66,12 @@ mod ai6_pending_worker_baseline {
             self.dropped.store(true, Ordering::Release);
         }
         pub(super) fn guard(&self, boundary: usize) -> bool {
-            if !self.dropped.load(Ordering::Acquire) {
+            let dropped = self.dropped.load(Ordering::Acquire);
+            if !dropped && self.expected == 0 {
                 return false;
             }
             self.event(if boundary == EXPECT_OK { ATTEMPT_OK } else { ATTEMPT_ERR });
-            self.event(if self.expected == boundary {
+            self.event(if dropped && self.expected == boundary {
                 EXPECTED_SUPPRESSION
             } else {
                 UNEXPECTED_SUPPRESSION
@@ -162,6 +166,7 @@ mod ai6_pending_worker_baseline {
         }
         require(go_tx.send(()).is_ok());
         sidecar.join_worker(); // actual thread retirement, not suppression
+        event(WORKER_JOINED);
         require(XAsyncGetStatus(ptr, false) == wanted);
         require(XTaskQueueDispatch(q, COMPLETION, 0));
         event(DISPATCH_TRUE);
@@ -190,14 +195,19 @@ mod ai6_pending_worker_baseline {
         }
         require(call(ptr).is_none());
         let events = sidecar.journal();
-        for kind in [WORK_ENTER, WORK_RETURN, CLEANUP_ENTER, DROP_DONE, PUBLISH,
-                     SUBMIT_OK_MANUAL, CALLBACK_ENTER, CALLBACK_EXIT, DISPATCH_TRUE, DISPATCH_EMPTY] {
+        for kind in [WORK_ENTER, WORK_RETURN, WORKER_JOINED, REGISTRY_REMOVED,
+                     CLEANUP_ENTER, DROP_DONE, PUBLISH, SUBMIT_OK_MANUAL,
+                     CALLBACK_ENTER, CALLBACK_EXIT, DISPATCH_TRUE, DISPATCH_EMPTY] {
             once(&events, kind);
         }
         for kind in [SUBMIT_OK_OTHER, INLINE_FALLBACK, UNEXPECTED_SUPPRESSION] {
             require(count(&events, kind) == 0);
         }
+        before(&events, REGISTRY_REMOVED, CLEANUP_ENTER);
         before(&events, CLEANUP_ENTER, DROP_DONE);
+        before(&events, WORK_RETURN, WORKER_JOINED);
+        before(&events, WORKER_JOINED, CALLBACK_ENTER);
+        require(count(&events, CANCEL_PROVIDER) == if expected == 0 { 0 } else { 1 });
         before(&events, CALLBACK_ENTER, CALLBACK_EXIT);
         before(&events, SUBMIT_OK_MANUAL, CALLBACK_ENTER);
         before(&events, CALLBACK_EXIT, DISPATCH_TRUE);
@@ -207,6 +217,7 @@ mod ai6_pending_worker_baseline {
             let attempt = if expected == EXPECT_OK { ATTEMPT_OK } else { ATTEMPT_ERR };
             once(&events, attempt);
             require(count(&events, if expected == EXPECT_OK { ATTEMPT_ERR } else { ATTEMPT_OK }) == 0);
+            before(&events, CANCEL_PROVIDER, REGISTRY_REMOVED);
             before(&events, DROP_DONE, WORK_RETURN);
             before(&events, WORK_RETURN, attempt);
             before(&events, attempt, EXPECTED_SUPPRESSION);
@@ -221,7 +232,7 @@ mod ai6_pending_worker_baseline {
         XTaskQueueCloseHandle(q);
         // No workers, registry entry or queued callback remains.
         drop(block);
-        eprintln!("AI6_BASELINE_WITNESS expected={expected} status={wanted:#x} committed={}", events.len());
+        eprintln!("AI6_BASELINE_WITNESS expected={expected} status={wanted:#x} size={size} used={used} output={output:02x?} worker_joined=true journal={events:?}");
     }
 
     // Draft names only; intentionally ignored until separate authorization.
