@@ -61,6 +61,8 @@ EXPECTED_PREVIEW = (
 CAP = 4 * 1024 * 1024  # proposed per-stream bound, not a disk quota
 MAX_FILE = 64 * 1024 * 1024
 MAX_FILES = 4096
+GENERATED = frozenset(("crates/victory-loader/src/upscaler.rs",
+                       "crates/victory-hle/src/modules/xmem_tile_replay.rs"))
 
 
 class Rejected(Exception):
@@ -88,6 +90,33 @@ def root(path):
     require(path.is_absolute() and path.resolve() == path and path.is_dir(),
             "noncanonical_root")
     return path
+
+
+def distinct_roots(roots):
+    require(len(set(roots)) == len(roots), "duplicate_root")
+    require(all(a not in b.parents for i, a in enumerate(roots)
+                for j, b in enumerate(roots) if i != j), "nested_root")
+
+
+def prepared_roster(raw, working):
+    raw_paths = {row[0] for row in raw}
+    actual = {row[0] for row in working}
+    require(not raw_paths & GENERATED, "generated_already_raw")
+    require(len(actual) == len(working) and actual == raw_paths | GENERATED,
+            "prepared_file_set")
+    require(all(row[1] & 0o111 == 0 for row in working), "prepared_exec_mode")
+
+
+def exact_checkout(raw, working):
+    raw_map = {p: (mode, sha) for p, mode, sha in raw}
+    work_map = {row[0]: row for row in working}
+    require(len(raw_map) == len(raw) and len(work_map) == len(working) and
+            set(raw_map) == set(work_map), "checkout_file_set")
+    for path, (mode, sha) in raw_map.items():
+        row = work_map[path]
+        require(row[3] == sha, "checkout_byte_drift")
+        require(bool(row[1] & 0o111) == (mode == "100755"), "checkout_exec_mode")
+    return work_map
 
 
 def file_row(directory, name):
@@ -160,8 +189,17 @@ def capture(argv, cwd, env, log_dir, name, seconds):
                         "stream_bound")
                 time.sleep(0.05)
             require(proc.returncode == 0, "command_failed")
+            # Detect a still-live original group after parent exit. This
+            # cannot detect descendants that escaped the process group.
+            try:
+                os.killpg(proc.pid, 0)
+            except ProcessLookupError:
+                pass
+            else:
+                raise Rejected("surviving_process_group")
         finally:
-            # No surviving command-group child, even if parent exited.
+            # Best-effort cleanup only; wrapper must provide external
+            # containment and establish quiescence before accepting hashes.
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
             except ProcessLookupError:
@@ -207,15 +245,34 @@ class Draft:
 
     def pins(self, cwd, expected, rows):
         self.head(cwd, expected)
-        raw = {p: (mode, sha) for p, mode, sha in self.raw_tree(cwd)}
-        working = {x[0]: x for x in inventory(cwd)}
-        require(set(raw) == set(working), "checkout_file_set")
+        raw_rows = self.raw_tree(cwd)
+        raw = {p: (mode, sha) for p, mode, sha in raw_rows}
+        # BASE/AI5 attributes specify LF patch files only. Require exact
+        # Git object bytes for every file here; upstream is separate.
+        working = exact_checkout(raw_rows, inventory(cwd))
         for path, sha in rows:
             require(raw.get(path) == ("100644", sha), "raw_input_pin")
             row = working[path]
             require(row[3] == sha and row[1] & 0o111 == 0, "working_input_pin")
         # All actual working bytes, not just pins, are retained in receipt.
         return list(working.values())
+
+    def metadata(self, cwd):
+        # Semantic metadata snapshots, not byte identity of all .git internals.
+        # Wrapper must inspect effective config and reject unsafe entries.
+        values = {}
+        for label, args in (
+            ("config", ("config", "--local", "--null", "--list")),
+            ("index", ("ls-files", "--stage", "-z")),
+            ("flags", ("ls-files", "-v", "-z")),
+            ("status", ("status", "--porcelain=v1", "-z", "--untracked-files=all")),
+        ):
+            data = self.git_out(cwd, *args)
+            if label == "flags":
+                require(all(row.startswith(b"H ") for row in data.split(b"\0") if row),
+                        "index_flags")
+            values[label] = hashlib.sha256(data).hexdigest()
+        return values
 
     def prepare(self, base, ai5, target):
         # This method is a review draft, not authorization. Wrapper must
@@ -226,8 +283,7 @@ class Draft:
                 not target.exists() and not target.is_symlink() and target.parent.is_dir(),
                 "target_not_fresh")
         roots = (base, ai5, target, self.logs)
-        require(all(a != b and a not in b.parents for a in roots for b in roots if a is not b),
-                "overlap")
+        distinct_roots(roots)
         base_before = self.pins(base, BASE, INPUTS)
         ai5_before = self.pins(ai5, AI5, INPUTS + PREVIEW_INPUTS)
         # Do not allow unrelated modified source/stdlib-shadow files.
@@ -235,6 +291,8 @@ class Draft:
                 "base_dirty")
         require(self.git_out(ai5, "status", "--porcelain=v1", "--untracked-files=all") == b"",
                 "ai5_dirty")
+        base_meta = self.metadata(base)
+        ai5_meta = self.metadata(ai5)
         versions = {}
         for name, exe in (("python", self.python), ("git", self.git)):
             out, err = self.cmd([exe, "--version"], base)
@@ -253,7 +311,8 @@ class Draft:
         require(len(raw) == 190 and all(row[1] == "100644" for row in raw), "raw_roster")
         require((LEAF, "100644", RAW) in raw, "raw_leaf")
         before = inventory(target)
-        require({row[0] for row in raw} <= {row[0] for row in before}, "missing_raw_path")
+        prepared_roster(raw, before)
+        target_meta = self.metadata(target)
         require(file_row(target, LEAF)[3] == PRE, "prepared_leaf")
         out2, err2 = self.cmd([self.python, str(ai5 / PREVIEW_INPUTS[0][0]), str(target)], ai5, 60)
         require(out2 == EXPECTED_PREVIEW and err2 == b"", "preview_receipt")
@@ -261,6 +320,10 @@ class Draft:
         require(inventory(target) == before and self.raw_tree(target) == raw, "preview_changed")
         require(self.pins(base, BASE, INPUTS) == base_before, "base_changed")
         require(self.pins(ai5, AI5, INPUTS + PREVIEW_INPUTS) == ai5_before, "ai5_changed")
+        require(self.metadata(base) == base_meta and self.metadata(ai5) == ai5_meta and
+                self.metadata(target) == target_meta, "metadata_changed")
+        require(self.git_out(target, "remote", "get-url", "--push", "origin").strip() == b"DISABLED",
+                "upstream_push_changed")
         # Caller must emit only this structured record, not raw logs or
         # private paths. Approval/attempt identity is added by the wrapper.
         return {"schema": "ai1-source-only-draft-v1", "base": BASE, "ai5": AI5,
@@ -270,6 +333,8 @@ class Draft:
                 "ai5_working": ai5_before, "preview": out2.decode("ascii").strip(),
                 "builder_stdout_sha256": hashlib.sha256(out).hexdigest(),
                 "builder_stderr_sha256": hashlib.sha256(err).hexdigest(),
+                "metadata_before_after": {"base": base_meta, "ai5": ai5_meta,
+                                          "target": target_meta},
                 "preview_inventory_unchanged": True, "compile_requested": False}
 
 
