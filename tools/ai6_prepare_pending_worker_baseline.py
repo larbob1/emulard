@@ -5,8 +5,8 @@ import hashlib
 from pathlib import Path
 
 PREIMAGE = "068d75f2a8a50b7a4f0ec7a45e9c849c657bcde1"
-FIXTURE = "96b180eb8fcc9663d8073826ff099a6dbfcc6a6d"
-POSTIMAGE = "6cd1998a70ce9709c9d4d40217460cf7d05844e8"
+FIXTURE = "b657f9907dbfe421ceb739355cf9c001f8081cb6"
+POSTIMAGE = "0a13f97606e2e5a8ad04966ff48653c2ac3d46d3"
 LEAF = Path("crates/victory-hle/src/modules/xasync.rs")
 EDITS = [
   [
@@ -19,7 +19,7 @@ EDITS = [
   ],
   [
     "        let state = data.context.cast::<Data>();\n        match op {\n            // SAFETY: boxed in `pending_with`; nothing runs after cleanup.\n            OP_CLEANUP => drop(unsafe { Box::from_raw(state) }),",
-    "        let state = data.context.cast::<Data>();\n        match op {\n            // SAFETY: boxed in `pending_with`; nothing runs after cleanup.\n            OP_CLEANUP => {\n                #[cfg(test)]\n                ai6_pending_worker_baseline::event(ai6_pending_worker_baseline::CLEANUP_ENTER);\n                drop(unsafe { Box::from_raw(state) });\n                #[cfg(test)]\n                ai6_pending_worker_baseline::dropped();\n            }"
+    "        let state = data.context.cast::<Data>();\n        match op {\n            // SAFETY: boxed in `pending_with`; nothing runs after cleanup.\n            #[cfg(test)]\n            OP_CANCEL => {\n                ai6_pending_worker_baseline::event(ai6_pending_worker_baseline::CANCEL_PROVIDER);\n            }\n            OP_CLEANUP => {\n                #[cfg(test)]\n                ai6_pending_worker_baseline::event(ai6_pending_worker_baseline::CLEANUP_ENTER);\n                drop(unsafe { Box::from_raw(state) });\n                #[cfg(test)]\n                ai6_pending_worker_baseline::dropped();\n            }"
   ],
   [
     "                let (block, state) = (data.block as usize, state as usize);\n                std::thread::spawn(move || {\n                    let result = work.map_or(Err(E_ABORT), |work| work());",
@@ -32,6 +32,10 @@ EDITS = [
   [
     "                    XAsyncComplete(block as *mut AsyncBlock, hr, len);\n                });\n            }\n            // SAFETY: as above; the runtime checked the buffer's size.\n            OP_GET_RESULT => unsafe {\n                let state = (*state).lock().unwrap_or_else(|e| e.into_inner());",
     "                    #[cfg(test)]\n                    if hr < 0 {\n                        if let Some(s) = worker_witness.as_ref() {\n                            if s.guard(2) { return; }\n                        }\n                    }\n                    XAsyncComplete(block as *mut AsyncBlock, hr, len);\n                });\n                #[cfg(test)]\n                if let Some(s) = witness { s.keep_worker(worker); }\n                #[cfg(not(test))]\n                drop(worker);\n            }\n            // SAFETY: as above; the runtime checked the buffer's size.\n            OP_GET_RESULT => unsafe {\n                #[cfg(test)]\n                ai6_pending_worker_baseline::event(ai6_pending_worker_baseline::GET_RESULT);\n                let state = (*state).lock().unwrap_or_else(|e| e.into_inner());"
+  ],
+  [
+    "    let removed = lock(&CALLS).remove(&(block as usize));\n    if let Some(call) = removed {\n        call.provider(OP_CLEANUP, block, 0, std::ptr::null_mut());",
+    "    let removed = lock(&CALLS).remove(&(block as usize));\n    if let Some(call) = removed {\n        #[cfg(test)]\n        ai6_pending_worker_baseline::event(ai6_pending_worker_baseline::REGISTRY_REMOVED);\n        call.provider(OP_CLEANUP, block, 0, std::ptr::null_mut());"
   ]
 ]
 
