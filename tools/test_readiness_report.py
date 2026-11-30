@@ -96,6 +96,42 @@ class ReadinessReportTests(unittest.TestCase):
             self.assertIsNone(memory["reported_missing_pages"])
             self.assertNotIn("private-address", json.dumps(report))
 
+    def test_completed_feedback_dirty_numeric_quality(self):
+        marker = "completed raw memory feedback"
+        for fields, quality in [
+            ("", "missing"), (" dirty_pages=", "invalid"),
+            (" dirty_pages=-1", "invalid"), (" dirty_pages=bad", "invalid"),
+            (" dirty_pages=4.5", "invalid"), (" dirty_pages=4x", "invalid"),
+            (" dirty_pages=4 dirty_pages=bad", "invalid"),
+            (" dirty_pages=4 dirty_pages=4", "invalid"),
+            (" dirty_pages=2097152", "invalid"),
+            (" dirty_pages=1000000000000", "invalid"),
+            (" dirty_pages=４", "invalid"),
+        ]:
+            with self.subTest(fields=fields):
+                memory = summarize_readiness([marker + fields])["memory"]
+                self.assertEqual(memory["completed_feedback_reports"], 1)
+                self.assertEqual(memory["dirty_numeric_reports"][quality], 1)
+                self.assertIsNone(memory["reported_dirty_pages"])
+
+    def test_completed_feedback_zero_bound_and_incomplete_aggregate(self):
+        marker = "completed raw memory feedback"
+        zero = marker + " missing=1 dirty_pages=0"
+        maximum = "dirty_pages=2097151 " + marker + " missing=0"
+        self.assertEqual(summarize_readiness([zero])["memory"]["reported_dirty_pages"], 0)
+        good = [zero, maximum, marker + " missing=0 dirty_pages=3 private=secret-path"]
+        report = summarize_readiness(good)
+        self.assertEqual(report["memory"]["reported_dirty_pages"], 2097154)
+        self.assertEqual(report["memory"]["dirty_numeric_reports"],
+                         {"valid": 3, "missing": 0, "invalid": 0})
+        self.assertNotIn("secret-path", json.dumps(report))
+        for rows in ([marker, *good], [*good, marker + " dirty_pages=1x"],
+                     [good[0], marker, *good[1:]]):
+            memory = summarize_readiness(rows)["memory"]
+            self.assertEqual(memory["completed_feedback_reports"], 4)
+            self.assertEqual(memory["dirty_numeric_reports"]["valid"], 3)
+            self.assertIsNone(memory["reported_dirty_pages"])
+
     def test_empty_log_has_no_inferred_success(self):
         report = summarize_readiness([])
         self.assertIsNone(report["builder"]["last_missing"])
@@ -104,6 +140,9 @@ class ReadinessReportTests(unittest.TestCase):
         self.assertEqual(report["frame"]["samples"], 0)
         self.assertIsNone(report["memory"]["reported_missing_pages"])
         self.assertEqual(report["memory"]["fault_numeric_reports"],
+                         {"valid": 0, "missing": 0, "invalid": 0})
+        self.assertIsNone(report["memory"]["reported_dirty_pages"])
+        self.assertEqual(report["memory"]["dirty_numeric_reports"],
                          {"valid": 0, "missing": 0, "invalid": 0})
 
 if __name__ == "__main__":
