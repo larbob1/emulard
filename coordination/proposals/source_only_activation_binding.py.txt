@@ -1,0 +1,86 @@
+"""Inert source-only wrapper validation draft; no entry point or executor."""
+import re
+
+RUNNER = "af54e3aebfb92784e17a326bf1e0d7eee073708c"
+BASE = "08472987ffee011796d48d7c90114439a6a68908"
+AI5 = "31891314528e9c06716070b1a903613461416782"
+UPSTREAM = "51700c6d43a3507fa65e50fe4bb64074ce706cd4"
+REPO = "larbob1/emulard"
+MANIFESTS = {
+    "Cargo.toml": (2730, "4e21b692d66103d990003164b6f1e4f700bc4086"),
+    "Cargo.lock": (22158, "29bab8c72233fbd9552e646c79316bc9439df0d7"),
+    "crates/victory-hle/Cargo.toml": (1583, "a2fa943c5095cfd8256ee3e9a7c5d2a51cde6ac7"),
+    "rust-toolchain.toml": (123, "080921b01e3424fe578ea90aaea25d16c70af919"),
+    ".cargo/config.toml": (49, "9741f113e7d9232f8ce681fe876bc3f6105d81ad"),
+}
+
+
+class Rejected(Exception):
+    pass
+
+
+def require(ok, code):
+    if not ok:
+        raise Rejected(code)
+
+
+def sha(value):
+    return type(value) is str and re.fullmatch(r"[0-9a-f]{40}", value) is not None
+
+
+def positive(value):
+    return type(value) is int and value > 0
+
+
+def check_binding(policy, event, context, approval):
+    """Compare already-authenticated inputs only. Never authorize a run.
+
+    Future wrapper must obtain trusted platform event/context, owner ID and
+    approval independently; caller-provided dictionaries are not proof.
+    A separate durable single-use reservation is required before execution.
+    """
+    head = policy["head"]
+    require(sha(head) and sha(policy["workflow_blob"]) and positive(policy["pr"])
+            and positive(policy["owner_id"]) and type(policy["branch"]) is str
+            and policy["branch"].startswith("dev/performance-phase6-"), "policy")
+    require(policy["runner_blob"] == RUNNER and policy["base"] == BASE
+            and policy["ai5"] == AI5 and policy["upstream"] == UPSTREAM, "policy_inputs")
+    label = "source-only-ok-" + head
+    pr = event["pull_request"]
+    require(event["action"] == "labeled" and event["repository"]["full_name"] == REPO
+            and pr["head"]["repo"]["full_name"] == REPO
+            and pr["base"]["repo"]["full_name"] == REPO
+            and positive(pr["number"]) and pr["number"] == policy["pr"]
+            and pr["base"]["sha"] == BASE
+            and pr["base"]["ref"] == "dev/performance-phase6"
+            and pr["head"]["sha"] == head and pr["head"]["ref"] == policy["branch"]
+            and event["label"]["name"] == label
+            and type(event["sender"]["id"]) is int
+            and event["sender"]["id"] == policy["owner_id"], "event_binding")
+    require(context["repository"] == REPO and context["event_name"] == "pull_request"
+            and context["checkout_head"] == head and context["workflow_blob"] == policy["workflow_blob"]
+            and context["runner_blob"] == RUNNER and positive(context["run_id"])
+            and type(context["run_attempt"]) is int and context["run_attempt"] == 1,
+            "run_binding")
+    require(all(type(approval[k]) is int for k in ("owner_id", "pr", "max_attempts")),
+            "approval_integer_types")
+    require(approval == {"owner_id": policy["owner_id"], "repository": REPO,
+                         "pr": policy["pr"], "head": head, "base": BASE,
+                         "workflow_blob": policy["workflow_blob"], "runner_blob": RUNNER,
+                         "ai5": AI5, "upstream": UPSTREAM,
+                         "scope": "source-only-ai5-preview", "max_attempts": 1}, "approval_binding")
+    return (REPO, policy["pr"], head, context["run_id"], context["run_attempt"])
+
+
+def check_manifests(prepared):
+    """Check actual prepared inventory tuples (path, mode, bytes, Git, SHA256)."""
+    rows = {row[0]: row for row in prepared}
+    require(len(rows) == len(prepared), "duplicate_prepared_path")
+    for path, (size, git) in MANIFESTS.items():
+        row = rows.get(path)
+        require(row is not None and len(row) == 5 and row[2:4] == (size, git)
+                and type(row[1]) is int and row[1] & 0o111 == 0, "manifest_pin")
+
+
+# Intentionally no executor. Binding equality is not authenticated approval,
+# atomic consumption, effective config verification or resource containment.
