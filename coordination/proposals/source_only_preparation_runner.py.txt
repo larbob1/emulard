@@ -1,0 +1,276 @@
+"""INERT REVIEW DRAFT. No CLI/entry point; no workflow imports this file.
+Linux-only source preparation contract. Not approved to execute.
+External reviewed activation wrapper and resource limits still required.
+"""
+import hashlib
+import json
+import os
+from pathlib import Path
+import signal
+import stat
+import subprocess
+import time
+
+BASE = "08472987ffee011796d48d7c90114439a6a68908"
+AI5 = "31891314528e9c06716070b1a903613461416782"
+UPSTREAM = "51700c6d43a3507fa65e50fe4bb64074ce706cd4"
+RAW_TREE = "0679607ea90d6d7549a1546eda6506302cacead7"
+LEAF = "crates/victory-hle/src/modules/dstorage.rs"
+RAW = "5fe9aba9aa336dcaace3c21e72040de4efb1e0dd"
+PRE = "bee5b9d71cb8f11c060b798485bd8e68391b36bd"
+POST = "78aadca847ebbf8ed99e3141d9a24d6646418803"
+INPUTS = (
+    ("tools/build_runtime.py", "31bc201ad006b304542e8b03405c1a9090d76804"),
+    ("patches/belobug-integer-blend-fxceless.patch", "7b67c97dca511497d514be8e0f9476adac2782b6"),
+    ("patches/wine-disk-backed-memory.patch", "4d31f3ac0d671a87e3618ef8d05ee24476e88212"),
+    ("patches/paired-wave-presentx.patch", "5e83baa1b3dd25eac4906ae2150fd684e5c9a411"),
+    ("patches/paired-wave-accc.patch", "672effe4032a7190f0e81e935c15624e083578a0"),
+    ("patches/paired-wave-loop-latches.patch", "4ef8d92155b7a6bbe8fc55f09f8eedd3d028edc1"),
+    ("patches/paired-wave-map-runs.patch", "2ae3746e7bc095b0edd87e2863b6af650cb4208c"),
+    ("patches/paired-wave-placed-uav.patch", "ac89081b96fa3f9170c5c2736568876fdf2ead28"),
+    ("patches/paired-wave-present-capture.patch", "7c56843d6237cd2415c70a94c535bee48525f836"),
+    ("patches/paired-wave-graphics-priority.patch", "d9e7b15639dc543838cfd03d062e64ce5baf0891"),
+    ("patches/paired-wave-dropped-scene-draws.patch", "63a89a376c8c54829273919a01f0a87e1d1213d2"),
+    ("patches/paired-wave-native-upscaler.patch", "a6a1c344c5395e0e5131e62d55271cb0459fdd66"),
+    ("patches/paired-wave-remap-timing.patch", "f8f2f0655d5faebf75981359a2bd2fcb1e6a3da0"),
+    ("patches/paired-wave-wine-placeholder-reuse.patch", "16674402971dbaf0ac274e10f712e9361fde963f"),
+    ("tools/apply_pipeline_stack_patch.py", "7fc94e1376c87b66a1de6de460efe85958760d12"),
+    ("patches/paired-wave-worker-tracing.patch", "f41f87c52fc671f384837693564b1337a18ce5bb"),
+    ("tools/apply_mapping_fastpath.py", "6dc9e80849687f83285029ccd0b8ea7871420695"),
+    ("tools/apply_mapping_diff.py", "d773a3852e29330b445c60f3db45adcaf57542d3"),
+    ("tools/apply_texture_snapshot.py", "28e291dd040364f35f230580a1da2c3aafc57fbb"),
+    ("tools/apply_gpu_copy_perf.py", "ca74c78c0eb9c32529c4c941a526ecb78a995801"),
+    ("tools/apply_pipeline_perf.py", "09a830f0e0cdc9d6f3c1383d4ab0c797b331b6e6"),
+    ("tools/apply_disk_worker_perf.py", "1fae3ab50c31ed8a3d77bf4cd063d5d8aca66d37"),
+    ("tools/apply_paired_tile_replay.py", "67db0a4cf6a6ba57c609c4c2604c3a51c9c69783"),
+    ("tools/apply_checked_unmap.py", "d0c1d080487be1dde4eba834ad06e2e50e2a9d63"),
+    ("tools/apply_mapping_preflight.py", "e7f4854ba945216b02f8f840718f46c551ee996a"),
+    ("tools/apply_mapping_hotpath.py", "66d7e80930e5104fcd2cb02e609b83ef5ed5b1af"),
+    ("tools/apply_alias_direct_run.py", "eb5bd1769fdc56f9bc67ddcd4118b3e41bb65cec"),
+    ("tools/paired_tile_replay.rs", "080cf0bcd93dad9cfae017f4930cbb51c072c7b4"),
+)
+PREVIEW_INPUTS = (
+    ("tools/prepare_storage_status_correction_native.py", "e5555725356ac2c0886c6d05f76f58c247710693"),
+    ("probes/storage_status_correction_manifest.json", "226c70998767239ff759994f1851e6aae2abcfb6"),
+    ("probes/storage_status_correction_native.rs", "2c4975626f2f6bb2fd3af279729167641fb52726"),
+)
+EXPECTED_PREVIEW = (
+    f"raw={RAW} prepared={PRE} fixture={PREVIEW_INPUTS[2][1]} "
+    f"postimage={POST} edits=27 preview_only=1\n"
+).encode("ascii")
+CAP = 4 * 1024 * 1024  # proposed per-stream bound, not a disk quota
+MAX_FILE = 64 * 1024 * 1024
+MAX_FILES = 4096
+
+
+class Rejected(Exception):
+    pass
+
+
+def require(ok, code):
+    if not ok:
+        raise Rejected(code)
+
+
+def blob(data):
+    return hashlib.sha1(b"blob " + str(len(data)).encode("ascii") + b"\0" + data).hexdigest()
+
+
+def safe_path(name):
+    parts = name.split("/")
+    require(bool(name) and not name.startswith("/") and
+            all(x not in ("", ".", "..", ".git") for x in parts) and
+            "\\" not in name and all(32 <= ord(c) < 127 for c in name),
+            "unsafe_path")
+
+
+def root(path):
+    require(path.is_absolute() and path.resolve() == path and path.is_dir(),
+            "noncanonical_root")
+    return path
+
+
+def file_row(directory, name):
+    safe_path(name)
+    p = directory / name
+    require(p.resolve() == p, "symlink_path")
+    st = p.lstat()
+    require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and
+            0 <= st.st_size <= MAX_FILE, "unexpected_file")
+    data = p.read_bytes()
+    require(len(data) == st.st_size, "size_drift")
+    return (name, stat.S_IMODE(st.st_mode), len(data), blob(data),
+            hashlib.sha256(data).hexdigest())
+
+
+def inventory(directory):
+    rows = []
+    def fail(_error):
+        raise Rejected("walk_error")
+    for here, dirs, files in os.walk(directory, followlinks=False, onerror=fail):
+        current = Path(here)
+        if current == directory:
+            require(".git" in dirs and not (directory / ".git").is_symlink(),
+                    "real_git_directory_required")
+            dirs.remove(".git")
+        for name in dirs:
+            p = current / name
+            safe_path(p.relative_to(directory).as_posix())
+            require(p.resolve() == p and p.is_dir() and not p.is_symlink(),
+                    "unexpected_directory")
+        for name in files:
+            rows.append(file_row(directory, (current / name).relative_to(directory).as_posix()))
+            require(len(rows) <= MAX_FILES, "file_count_bound")
+    rows.sort()
+    require(len(rows) == len({r[0] for r in rows}), "duplicate_path")
+    return rows
+
+
+def controlled_env(home, temp, reviewed_path):
+    # Wrapper must verify absolute trusted executable directories and exact
+    # Python/Git versions; do not accept arbitrary user-provided PATH.
+    require(home.is_dir() and temp.is_dir(), "sandbox_dirs")
+    template = home / "empty-template"
+    require(template.is_dir() and not any(template.iterdir()), "template_not_empty")
+    return {
+        "PATH": reviewed_path, "HOME": str(home), "XDG_CONFIG_HOME": str(home),
+        "TMPDIR": str(temp), "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
+        "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_TERMINAL_PROMPT": "0", "GIT_TEMPLATE_DIR": str(template),
+        "GIT_CONFIG_COUNT": "3",
+        "GIT_CONFIG_KEY_0": "core.hooksPath", "GIT_CONFIG_VALUE_0": "/dev/null",
+        "GIT_CONFIG_KEY_1": "core.autocrlf", "GIT_CONFIG_VALUE_1": "false",
+        "GIT_CONFIG_KEY_2": "core.fsmonitor", "GIT_CONFIG_VALUE_2": "false",
+        "PYTHONNOUSERSITE": "1", "PYTHONDONTWRITEBYTECODE": "1",
+    }
+
+
+def capture(argv, cwd, env, log_dir, name, seconds):
+    # A reviewed external job timeout and disk/resource quota remain
+    # necessary: periodic size polling is not a hard disk-write limit.
+    out, err = log_dir / (name + ".out"), log_dir / (name + ".err")
+    with out.open("xb") as a, err.open("xb") as b:
+        proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                                stdout=a, stderr=b, start_new_session=True)
+        until = time.monotonic() + seconds
+        try:
+            while proc.poll() is None:
+                require(time.monotonic() < until, "command_timeout")
+                require(out.stat().st_size <= CAP and err.stat().st_size <= CAP,
+                        "stream_bound")
+                time.sleep(0.05)
+            require(proc.returncode == 0, "command_failed")
+        finally:
+            # No surviving command-group child, even if parent exited.
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait()
+    require(out.stat().st_size <= CAP and err.stat().st_size <= CAP, "stream_bound")
+    return out.read_bytes(), err.read_bytes()
+
+
+class Draft:
+    def __init__(self, env, log_dir, python, git):
+        self.env, self.logs, self.python, self.git = env, root(log_dir), python, git
+        self.serial = 0
+
+    def cmd(self, argv, cwd, seconds=30):
+        self.serial += 1
+        return capture(argv, cwd, self.env, self.logs, str(self.serial), seconds)
+
+    def git_out(self, cwd, *args):
+        out, err = self.cmd([self.git, *args], cwd)
+        require(not err, "git_stderr")
+        return out
+
+    def head(self, cwd, expected):
+        require(self.git_out(cwd, "rev-parse", "--show-toplevel").decode().strip() == str(cwd),
+                "git_root")
+        require(self.git_out(cwd, "rev-parse", "HEAD").decode().strip() == expected, "head")
+
+    def raw_tree(self, cwd):
+        out = self.git_out(cwd, "ls-tree", "-rz", "--full-tree", "HEAD")
+        rows = []
+        require(out.endswith(b"\0"), "tree_framing")
+        for line in out[:-1].split(b"\0"):
+            meta, path = line.split(b"\t", 1)
+            mode, kind, sha = meta.decode("ascii").split()
+            name = path.decode("ascii")
+            safe_path(name)
+            require(kind == "blob" and mode in ("100644", "100755"), "tree_type")
+            require(len(sha) == 40 and all(c in "0123456789abcdef" for c in sha), "tree_hash")
+            rows.append((name, mode, sha))
+        require(len(rows) == len({r[0] for r in rows}), "tree_duplicate")
+        return sorted(rows)
+
+    def pins(self, cwd, expected, rows):
+        self.head(cwd, expected)
+        raw = {p: (mode, sha) for p, mode, sha in self.raw_tree(cwd)}
+        working = {x[0]: x for x in inventory(cwd)}
+        require(set(raw) == set(working), "checkout_file_set")
+        for path, sha in rows:
+            require(raw.get(path) == ("100644", sha), "raw_input_pin")
+            row = working[path]
+            require(row[3] == sha and row[1] & 0o111 == 0, "working_input_pin")
+        # All actual working bytes, not just pins, are retained in receipt.
+        return list(working.values())
+
+    def prepare(self, base, ai5, target):
+        # This method is a review draft, not authorization. Wrapper must
+        # establish isolated real clean checkouts, local Git config audit,
+        # immutable tool pins, head-bound approval and no rerun.
+        base, ai5 = root(base), root(ai5)
+        require(target.is_absolute() and target.resolve() == target and
+                not target.exists() and not target.is_symlink() and target.parent.is_dir(),
+                "target_not_fresh")
+        roots = (base, ai5, target, self.logs)
+        require(all(a != b and a not in b.parents for a in roots for b in roots if a is not b),
+                "overlap")
+        base_before = self.pins(base, BASE, INPUTS)
+        ai5_before = self.pins(ai5, AI5, INPUTS + PREVIEW_INPUTS)
+        # Do not allow unrelated modified source/stdlib-shadow files.
+        require(self.git_out(base, "status", "--porcelain=v1", "--untracked-files=all") == b"",
+                "base_dirty")
+        require(self.git_out(ai5, "status", "--porcelain=v1", "--untracked-files=all") == b"",
+                "ai5_dirty")
+        versions = {}
+        for name, exe in (("python", self.python), ("git", self.git)):
+            out, err = self.cmd([exe, "--version"], base)
+            require(not err and bool(out.strip()), "version_receipt")
+            versions[name] = out.decode("ascii").strip()
+        # Fixed source-only command; no --build, cargo, or fixture application.
+        out, err = self.cmd([self.python, str(base / INPUTS[0][0]), str(target),
+                             "--paired-wave-refresh"], base, 600)
+        require(out.splitlines().count(b"Patched source prepared; compilation not attempted.") == 1,
+                "builder_receipt")
+        self.head(target, UPSTREAM)
+        require(self.git_out(target, "rev-parse", "HEAD^{tree}").decode().strip() == RAW_TREE, "tree_pin")
+        require(self.git_out(target, "remote", "get-url", "--push", "origin").strip() == b"DISABLED",
+                "upstream_push")
+        raw = self.raw_tree(target)
+        require(len(raw) == 190 and all(row[1] == "100644" for row in raw), "raw_roster")
+        require((LEAF, "100644", RAW) in raw, "raw_leaf")
+        before = inventory(target)
+        require({row[0] for row in raw} <= {row[0] for row in before}, "missing_raw_path")
+        require(file_row(target, LEAF)[3] == PRE, "prepared_leaf")
+        out2, err2 = self.cmd([self.python, str(ai5 / PREVIEW_INPUTS[0][0]), str(target)], ai5, 60)
+        require(out2 == EXPECTED_PREVIEW and err2 == b"", "preview_receipt")
+        self.head(target, UPSTREAM)
+        require(inventory(target) == before and self.raw_tree(target) == raw, "preview_changed")
+        require(self.pins(base, BASE, INPUTS) == base_before, "base_changed")
+        require(self.pins(ai5, AI5, INPUTS + PREVIEW_INPUTS) == ai5_before, "ai5_changed")
+        # Caller must emit only this structured record, not raw logs or
+        # private paths. Approval/attempt identity is added by the wrapper.
+        return {"schema": "ai1-source-only-draft-v1", "base": BASE, "ai5": AI5,
+                "upstream": UPSTREAM, "raw_tree": RAW_TREE, "versions": versions,
+                "inputs": INPUTS, "preview_inputs": PREVIEW_INPUTS,
+                "raw": raw, "prepared": before, "base_working": base_before,
+                "ai5_working": ai5_before, "preview": out2.decode("ascii").strip(),
+                "builder_stdout_sha256": hashlib.sha256(out).hexdigest(),
+                "builder_stderr_sha256": hashlib.sha256(err).hexdigest(),
+                "preview_inventory_unchanged": True, "compile_requested": False}
+
+
+# No __main__ block or invocation; intentionally stored as .py.txt.
