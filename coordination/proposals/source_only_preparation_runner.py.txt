@@ -61,8 +61,13 @@ EXPECTED_PREVIEW = (
 CAP = 4 * 1024 * 1024  # proposed per-stream bound, not a disk quota
 MAX_FILE = 64 * 1024 * 1024
 MAX_FILES = 4096
-GENERATED = frozenset(("crates/victory-loader/src/upscaler.rs",
-                       "crates/victory-hle/src/modules/xmem_tile_replay.rs"))
+# Prospective Linux LF bytes derived from pinned patch / sibling fixture.
+# These are expectations, not actual prepared-source receipts.
+GENERATED_PINS = {
+    "crates/victory-loader/src/upscaler.rs": (2426, "76f032fffb3e96705f456d21ee8e25ba5ccee6d0"),
+    "crates/victory-hle/src/modules/xmem_tile_replay.rs": (8051, "080cf0bcd93dad9cfae017f4930cbb51c072c7b4"),
+}
+GENERATED = frozenset(GENERATED_PINS)
 
 
 class Rejected(Exception):
@@ -104,7 +109,33 @@ def prepared_roster(raw, working):
     require(not raw_paths & GENERATED, "generated_already_raw")
     require(len(actual) == len(working) and actual == raw_paths | GENERATED,
             "prepared_file_set")
+    require(len(raw_paths) == len(raw), "raw_duplicate")
     require(all(row[1] & 0o111 == 0 for row in working), "prepared_exec_mode")
+    by_path = {row[0]: row for row in working}
+    for path, (size, sha) in GENERATED_PINS.items():
+        require(by_path[path][2:4] == (size, sha), "generated_content_pin")
+
+
+def exact_index(data, raw):
+    # ls-files --stage -z: mode SP object SP stage TAB path NUL.
+    # Raw HEAD and index are distinct; require an initially clean stage0
+    # index, including for the prepared target (builder edits worktree only).
+    require(data.endswith(b"\0"), "index_framing")
+    rows = []
+    for line in data[:-1].split(b"\0"):
+        try:
+            meta, path = line.split(b"\t", 1)
+            mode, sha, stage = meta.decode("ascii").split(" ")
+            name = path.decode("ascii")
+        except (ValueError, UnicodeError):
+            raise Rejected("index_record") from None
+        safe_path(name)
+        require(stage == "0" and mode in ("100644", "100755"), "index_stage_mode")
+        require(len(sha) == 40 and all(c in "0123456789abcdef" for c in sha), "index_hash")
+        rows.append((name, mode, sha))
+    require(len(rows) == len({r[0] for r in rows}) and
+            len(raw) == len({r[0] for r in raw}) and
+            sorted(rows) == sorted(raw), "index_head_mismatch")
 
 
 def exact_checkout(raw, working):
@@ -268,6 +299,8 @@ class Draft:
             ("status", ("status", "--porcelain=v1", "-z", "--untracked-files=all")),
         ):
             data = self.git_out(cwd, *args)
+            if label == "index":
+                exact_index(data, self.raw_tree(cwd))
             if label == "flags":
                 require(all(row.startswith(b"H ") for row in data.split(b"\0") if row),
                         "index_flags")
@@ -329,6 +362,7 @@ class Draft:
         return {"schema": "ai1-source-only-draft-v1", "base": BASE, "ai5": AI5,
                 "upstream": UPSTREAM, "raw_tree": RAW_TREE, "versions": versions,
                 "inputs": INPUTS, "preview_inputs": PREVIEW_INPUTS,
+                "generated_expected": GENERATED_PINS,
                 "raw": raw, "prepared": before, "base_working": base_before,
                 "ai5_working": ai5_before, "preview": out2.decode("ascii").strip(),
                 "builder_stdout_sha256": hashlib.sha256(out).hexdigest(),
