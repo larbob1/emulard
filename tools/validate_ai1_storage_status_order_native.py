@@ -357,15 +357,23 @@ def run_exact(exe, target, release, case):
     print(f"accepted case={CASES[case]} exit={p.returncode} kind=normal", flush=True)
     return full, ignored
 
+def verify_registration_delta(raw):
+    expected = {
+        "A\ttools/validate_ai1_storage_status_order_native.py",
+        "A\t.github/workflows/ai1-storage-status-order-native.yml",
+        "A\ttools/test_validate_ai1_storage_status_order_native.py",
+    }
+    observed = raw.decode("utf-8").splitlines()
+    if len(observed) != len(expected) or set(observed) != expected:
+        raise ValueError("registration delta must be exactly three additive paths")
+
+
 def main():
     if os.name != "nt":
         raise SystemExit("Windows native execution required")
     subprocess.run(["git", "merge-base", "--is-ancestor", REVIEWED, "HEAD"],
                    cwd=ROOT, check=True)
-    expected_delta = {"A\ttools/validate_ai1_storage_status_order_native.py",
-                      "A\t.github/workflows/ai1-storage-status-order-native.yml"}
-    if set(git(ROOT, "diff", "--name-status", REVIEWED, "HEAD").decode().splitlines()) != expected_delta:
-        raise ValueError("registration delta must be exactly two additive paths")
+    verify_registration_delta(git(ROOT, "diff", "--name-status", REVIEWED, "HEAD"))
     print("candidate_head=" + git(ROOT, "rev-parse", "HEAD").decode().strip(), flush=True)
     clean_env()
     for path, expected in PINS.items():

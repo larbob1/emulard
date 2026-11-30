@@ -134,6 +134,9 @@ class DiscoveryTests(unittest.TestCase):
                 self.assertEqual(direct.call_count, 3)
                 self.assertEqual(direct.call_args_list[0].args[0], [str(exe), "--list"])
                 self.assertEqual(direct.call_args_list[1].args[0], [str(exe), "--list", "--ignored"])
+                self.assertEqual(direct.call_args_list[2].args[0],
+                                 [str(exe), runner.NAMES[0], "--exact", "--ignored",
+                                  "--test-threads=1", "--format", "pretty", "--nocapture"])
 
     def test_exact(self):
         self.run_mock(self.discovery(runner.EXPECTED_FULL),
@@ -156,6 +159,60 @@ class DiscoveryTests(unittest.TestCase):
         for i, (f, g, stderr, code) in enumerate(cases):
             with self.subTest(mutation=i), self.assertRaises(ValueError):
                 self.run_mock(f, g, stderr, code)
+
+
+class RegistrationDeltaTests(unittest.TestCase):
+    # Deliberately independent expected roster: do not derive from validator.
+    paths = (
+        "A\t.github/workflows/ai1-storage-status-order-native.yml",
+        "A\ttools/validate_ai1_storage_status_order_native.py",
+        "A\ttools/test_validate_ai1_storage_status_order_native.py",
+    )
+
+    @staticmethod
+    def raw(rows):
+        return ("\n".join(rows) + "\n").encode("utf-8")
+
+    def test_exact_three(self):
+        runner.verify_registration_delta(self.raw(self.paths))
+        runner.verify_registration_delta(self.raw(reversed(self.paths)))
+
+    def test_missing_extra_modified_duplicate(self):
+        for rows in (
+            self.paths[:2],
+            self.paths + ("A\tunexpected.py",),
+            (self.paths[0].replace("A\t", "M\t"), *self.paths[1:]),
+            self.paths + (self.paths[0],),
+            (self.paths[0], self.paths[1], "R100\told.py\t" + self.paths[2][2:]),
+        ):
+            with self.subTest(rows=rows), self.assertRaisesRegex(ValueError, "exactly three"):
+                runner.verify_registration_delta(self.raw(rows))
+
+    def test_main_rejects_old_roster_before_preparation(self):
+        with patch.object(runner.os, "name", "nt"), \
+                patch.object(runner.subprocess, "run") as run, \
+                patch.object(runner, "git", return_value=self.raw(self.paths[:2])) as git, \
+                patch.object(runner, "clean_env") as env:
+            with self.assertRaisesRegex(ValueError, "exactly three"):
+                runner.main()
+            run.assert_called_once_with(
+                ["git", "merge-base", "--is-ancestor", runner.REVIEWED, "HEAD"],
+                cwd=runner.ROOT, check=True)
+            git.assert_called_once_with(runner.ROOT, "diff", "--name-status", runner.REVIEWED, "HEAD")
+            env.assert_not_called()
+
+    def test_main_accepts_exact_roster_before_preparation(self):
+        # Stop at clean_env, after the real main gate and head receipt.
+        with patch.object(runner.os, "name", "nt"), \
+                patch.object(runner.subprocess, "run") as run, \
+                patch.object(runner, "git", side_effect=[self.raw(self.paths), b"synthetic-head\n"]) as git, \
+                patch.object(runner, "clean_env", side_effect=RuntimeError("fixture stop")) as env, \
+                contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, "fixture stop"):
+                runner.main()
+            run.assert_called_once()
+            self.assertEqual(git.call_count, 2)
+            env.assert_called_once_with()
 
 
 if __name__ == "__main__":
