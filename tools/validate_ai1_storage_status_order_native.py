@@ -204,6 +204,12 @@ modules::xmem::tile_replay::tile_replay_captured_ranges: test""".splitlines())
 def lf(data):
     return data.replace(b"\r\n", b"\n")
 
+def rooted_absolute(path):
+    # Windows pathlib can classify incomplete UNC/device anchors as absolute
+    # even though they have no root. Do not resolve such ambiguous overrides.
+    return path.is_absolute() and bool(path.root)
+
+
 def cargo_home():
     # Relative paths resolve against Cargo's subprocess cwd, not this
     # runner's cwd. Reject ambiguous explicit overrides before invocation.
@@ -211,12 +217,15 @@ def cargo_home():
     if configured is None:
         home = Path.home() / ".cargo"
     else:
-        if not configured or not Path(configured).is_absolute():
+        if not configured or not rooted_absolute(Path(configured)):
             raise ValueError("CARGO_HOME must be an absolute nonempty path")
         home = Path(configured)
-    if not home.is_absolute():
-        raise ValueError("Cargo home must be absolute")
-    return home.resolve()
+    if not rooted_absolute(home):
+        raise ValueError("Cargo home must be absolute and rooted")
+    resolved = home.resolve()
+    if not rooted_absolute(resolved):
+        raise ValueError("Resolved Cargo home must be absolute and rooted")
+    return resolved
 
 
 def clean_env():

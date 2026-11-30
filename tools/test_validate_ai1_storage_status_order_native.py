@@ -3,7 +3,7 @@
 import contextlib
 import io
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import subprocess
 import tempfile
 import unittest
@@ -38,6 +38,29 @@ class CargoConfigTests(unittest.TestCase):
     def test_relative_and_empty(self):
         for value in ("", ".", "relative/home", "../home"):
             with self.subTest(value=value), patch.dict(os.environ, {"CARGO_HOME": value}):
+                with self.assertRaisesRegex(ValueError, "absolute"):
+                    runner.verify_cargo_config(self.target)
+                with self.assertRaisesRegex(ValueError, "absolute"):
+                    runner.clean_env()
+
+    def test_windows_rooted_absolute_lexical_forms(self):
+        cases = (
+            ("", False), (".", False), ("relative/home", False),
+            ("../home", False), ("C:home", False), ("C:", False),
+            (r"\home", False), ("/home", False),
+            ("C:/home", True), (r"\\server\share\home", True),
+            (r"\\?\C:\home", True), (r"\\?\UNC\server\share\home", True),
+            (r"\\server", False), (r"\\?\C:", False),
+            (r"\\?\UNC\server", False), (r"\\server\share", True),
+        )
+        for value, expected in cases:
+            with self.subTest(value=value):
+                self.assertEqual(runner.rooted_absolute(PureWindowsPath(value)), expected)
+
+    def test_rootless_windows_anchors_refused_before_resolution(self):
+        for value in (r"\\server", r"\\?\C:", r"\\?\UNC\server"):
+            with self.subTest(value=value), patch.dict(os.environ, {"CARGO_HOME": value}), \
+                    patch.object(runner, "Path", PureWindowsPath):
                 with self.assertRaisesRegex(ValueError, "absolute"):
                     runner.verify_cargo_config(self.target)
                 with self.assertRaisesRegex(ValueError, "absolute"):
