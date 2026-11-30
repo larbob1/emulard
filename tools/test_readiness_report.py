@@ -183,12 +183,29 @@ class ReadinessReportTests(unittest.TestCase):
         self.assertIsNone(memory["reported_dirty_pages"])
         self.assertEqual(memory["feedback_receipt_quality"]["missing"], 2)
 
+    def test_host_wait_warning_counts_only_observed_lines(self):
+        marker = "host submission not waited for"
+        rows = [
+            "WARN victory_gpu::host: " + marker + " error=private-path",
+            "\x1b[33m" + marker + "\x1b[0m error=private-error",
+            "host submission waited for",
+            "host GPU device removed after a submission",
+        ]
+        report = summarize_readiness(iter(rows), skip=1)
+        self.assertEqual(report["submission"], {"host_wait_warning_reports": 2})
+        self.assertNotIn("private-path", json.dumps(report))
+        self.assertNotIn("private-error", json.dumps(report))
+        self.assertIn("does not establish successful host retirement", report["note"])
+        self.assertEqual(summarize_readiness(rows[2:])["submission"],
+                         {"host_wait_warning_reports": 0})
+
     def test_empty_log_has_no_inferred_success(self):
         report = summarize_readiness([])
         self.assertIsNone(report["builder"]["last_missing"])
         self.assertEqual(report["builder"]["latest_observed_state"], "unobserved")
         self.assertEqual(report["builder"]["last_numeric_quality"], "unobserved")
         self.assertEqual(report["frame"]["samples"], 0)
+        self.assertEqual(report["submission"], {"host_wait_warning_reports": 0})
         self.assertIsNone(report["memory"]["reported_missing_pages"])
         self.assertEqual(report["memory"]["fault_numeric_reports"],
                          {"valid": 0, "missing": 0, "invalid": 0})
