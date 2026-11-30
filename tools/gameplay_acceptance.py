@@ -70,8 +70,11 @@ def run_evidence(run, report):
         # Translation failures may concern unused/optional shaders. Do not
         # infer executed required draws, but do not certify this trial either.
         reasons.append("shader_translation_drop_warning_observed")
-    # Observation only: milestone policy is unchanged pending separate review.
     host_wait_warnings, host_wait_quality = host_wait_evidence(report)
+    if host_wait_quality != "valid":
+        reasons.append("host_wait_warning_evidence_unavailable")
+    elif host_wait_warnings:
+        reasons.append("host_wait_warning_observed")
     dirty = report.get("dirty_observation")
     dirty_lines = dirty.get("message_lines") if isinstance(dirty, dict) else None
     if type(dirty_lines) is not int or dirty_lines < 0:

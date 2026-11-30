@@ -32,6 +32,19 @@ Never infer correctness from interval counters alone. Only counts are exported;
 no warning details, identities, paths or title data. This is a conservative
 review gate, not a new runtime telemetry producer or FPS optimization.
 
+## Host submission wait warning evidence
+
+The existing frame, paired and readiness reports count ANSI-normalized lines
+containing `host submission not waited for`, including any supplied warmup.
+Formal acceptance treats a positive count or unavailable count (missing or
+invalid) as insufficient evidence; observed correctness failures still take
+precedence. All four milestones retain their existing thresholds. A zero
+count means only that no matching line was found in the supplied input; even
+an empty input has zero observed lines. Count quality is not proof of source
+coverage, wait success, GPU retirement or required data delivery. Retain and
+review startup logs locally, verify the measured window and keep all existing
+operator checks. Only counts and fixed quality/reason labels are exported.
+
 ## Diagnostic-only observation exclusion (D12)
 
 Every trial now needs the operator check experimental_observation_disabled:
