@@ -75,6 +75,8 @@ def summarize_readiness(lines, skip=0):
               "fault_numeric_reports": {"valid": 0, "missing": 0, "invalid": 0},
               "completed_feedback_reports": 0, "reported_dirty_pages": None,
               "dirty_numeric_reports": {"valid": 0, "missing": 0, "invalid": 0},
+              "feedback_receipt_quality": {"valid": 0, "missing": 0, "invalid": 0,
+                                           "inconsistent": 0},
               "directory_capacity_reports": 0}
     def observed():
         for line in lines:
@@ -111,6 +113,18 @@ def summarize_readiness(lines, skip=0):
                 # pages exist. Its per-drain HashSet excludes the reserved page.
                 if quality == "valid" and pages > MAX_DIRTY_PAGES_PER_FEEDBACK:
                     quality = "invalid"
+                # Legacy drain_feedback emits only when at least one population
+                # is nonempty. Missing is a Vec, not the bounded dirty HashSet.
+                missing, missing_quality = numeric_field(line, "missing")
+                if "invalid" in (quality, missing_quality):
+                    receipt_quality = "invalid"
+                elif "missing" in (quality, missing_quality):
+                    receipt_quality = "missing"
+                elif missing == 0 and pages == 0:
+                    receipt_quality = "inconsistent"
+                else:
+                    receipt_quality = "valid"
+                memory["feedback_receipt_quality"][receipt_quality] += 1
                 quality_counts = memory["dirty_numeric_reports"]
                 quality_counts[quality] += 1
                 if quality == "valid" and not (quality_counts["invalid"] or quality_counts["missing"]):
@@ -133,6 +147,9 @@ def summarize_readiness(lines, skip=0):
                  "Dirty-page totals likewise require complete numeric feedback messages; "
                  "zero is valid for a missing-only drain, and counts are not unique across drains "
                  "or proof of actual byte changes or full write coverage. "
+                 "Feedback receipt quality separately checks both numeric fields and the "
+                 "producer's nonempty-drain invariant; invalid takes precedence over missing. "
+                 "The dirty-field total alone does not establish a valid joint receipt. "
                  "Builder state is the latest observed message, not a live state query; "
                  "a ready builder report means pipelines exist, not that their results are valid. "
                  "Unconditional shutdown has no pipeline count; stale counts are cleared.")

@@ -132,6 +132,57 @@ class ReadinessReportTests(unittest.TestCase):
             self.assertEqual(memory["dirty_numeric_reports"]["valid"], 3)
             self.assertIsNone(memory["reported_dirty_pages"])
 
+    def test_feedback_joint_receipt_quality(self):
+        marker = "completed raw memory feedback"
+        cases = [
+            ("missing=1 dirty_pages=0", "valid", "valid", 0),
+            ("missing=0 dirty_pages=1", "valid", "valid", 1),
+            ("missing=2097152 dirty_pages=2097151", "valid", "valid", 2097151),
+            ("missing=0 dirty_pages=0", "inconsistent", "valid", 0),
+            ("dirty_pages=2", "missing", "valid", 2),
+            ("missing=3", "missing", "missing", None),
+            ("", "missing", "missing", None),
+            ("missing=bad dirty_pages=3", "invalid", "valid", 3),
+            ("missing=1 missing=1 dirty_pages=3", "invalid", "valid", 3),
+            ("missing=-1 dirty_pages=3", "invalid", "valid", 3),
+            ("missing=１ dirty_pages=3", "invalid", "valid", 3),
+            ("missing=1000000000000 dirty_pages=3", "invalid", "valid", 3),
+            ("missing=0 dirty_pages=2097152", "invalid", "invalid", None),
+            ("dirty_pages=bad", "invalid", "invalid", None),
+            ("missing=bad", "invalid", "missing", None),
+            ("missing=2 dirty_pages=3 dirty_pages=3", "invalid", "invalid", None),
+        ]
+        for fields, expected, dirty_quality, total in cases:
+            with self.subTest(fields=fields):
+                memory = summarize_readiness([fields + " " + marker])["memory"]
+                counts = dict.fromkeys(("valid", "missing", "invalid", "inconsistent"), 0)
+                counts[expected] = 1
+                self.assertEqual(memory["feedback_receipt_quality"], counts)
+                self.assertEqual(memory["dirty_numeric_reports"][dirty_quality], 1)
+                self.assertEqual(memory["reported_dirty_pages"], total)
+
+    def test_feedback_joint_quality_mixed_and_private(self):
+        marker = "completed raw memory feedback"
+        rows = [
+            marker + " missing=2 dirty_pages=0",
+            marker + " missing=0 dirty_pages=0",
+            marker + " dirty_pages=2 private=secret-path",
+            marker + " missing=private-value dirty_pages=3",
+        ]
+        report = summarize_readiness(rows)
+        memory = report["memory"]
+        self.assertEqual(memory["completed_feedback_reports"], 4)
+        self.assertEqual(memory["feedback_receipt_quality"],
+                         {"valid": 1, "missing": 1, "invalid": 1, "inconsistent": 1})
+        self.assertEqual(memory["reported_dirty_pages"], 5)
+        self.assertEqual(memory["dirty_numeric_reports"],
+                         {"valid": 4, "missing": 0, "invalid": 0})
+        self.assertNotIn("secret-path", json.dumps(report))
+        self.assertNotIn("private-value", json.dumps(report))
+        memory = summarize_readiness([*rows, marker + " missing=1"])["memory"]
+        self.assertIsNone(memory["reported_dirty_pages"])
+        self.assertEqual(memory["feedback_receipt_quality"]["missing"], 2)
+
     def test_empty_log_has_no_inferred_success(self):
         report = summarize_readiness([])
         self.assertIsNone(report["builder"]["last_missing"])
@@ -144,6 +195,9 @@ class ReadinessReportTests(unittest.TestCase):
         self.assertIsNone(report["memory"]["reported_dirty_pages"])
         self.assertEqual(report["memory"]["dirty_numeric_reports"],
                          {"valid": 0, "missing": 0, "invalid": 0})
+
+        self.assertEqual(report["memory"]["feedback_receipt_quality"],
+                         {"valid": 0, "missing": 0, "invalid": 0, "inconsistent": 0})
 
 if __name__ == "__main__":
     unittest.main()
