@@ -1,79 +1,156 @@
-"""Inert capability evidence validator. No execution or authentication."""
+"""Inert capability receipt validator; no execution or authentication."""
+import hashlib
+import json
 import re
 
+MAX_JSON = 65536
+MAX_INT = (1 << 63) - 1
 LIMITS = ("memory_bytes", "tasks", "cpu_quota_us", "cpu_period_us",
           "wall_ms", "writable_bytes", "stream_bytes")
 PROBES = {
-    "normal": "completed", "memory": "limit_observed", "tasks": "limit_observed",
-    "cpu": "throttle_observed", "disk": "limit_observed",
-    "output": "limit_observed", "wall": "timeout_observed",
+    "normal": ("completed", "completion_count"),
+    "memory": ("limit_observed", "memory_limit_events"),
+    "tasks": ("limit_observed", "task_limit_events"),
+    "cpu": ("throttle_observed", "cpu_throttled_count"),
+    "disk": ("limit_observed", "disk_refusal_count"),
+    "output": ("limit_observed", "output_refusal_count"),
+    "wall": ("timeout_observed", "timeout_count"),
 }
+IDS = ("repo_id", "pr", "actor_id", "reviewer_id", "environment_id",
+       "run_id", "job_id", "attempt")
+SHAS = ("head", "base", "merge", "merge_tree", "workflow_blob", "reservation_commit")
+TOOLS = ("kernel", "systemd", "cgroup")
+SCOPE = {k: False for k in ("project_checkout", "source_fetch", "network",
+                            "builder", "preview", "compiler", "native")}
 
 
-def integer(value):
-    return type(value) is int and value > 0
+def fields(value, keys):
+    return type(value) is dict and set(value) == set(keys)
+
+
+def number(value, low=0, high=MAX_INT):
+    return type(value) is int and low <= value <= high
+
+
+def hexhash(value, length):
+    return type(value) is str and re.fullmatch(r"[0-9a-f]{%d}" % length, value) is not None
+
+
+def text(value):
+    return type(value) is str and 0 < len(value) <= 256 and value == value.strip() and value.isprintable()
+
+
+def canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
 
 
 def digest(value):
-    return type(value) is str and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+    return hashlib.sha256(value).hexdigest()
 
 
-def sha(value):
-    return type(value) is str and re.fullmatch(r"[0-9a-f]{40}", value) is not None
+def strict_json(raw):
+    def pairs(items):
+        result = {}
+        for key, value in items:
+            if key in result:
+                raise ValueError("duplicate key")
+            result[key] = value
+        return result
+
+    def bad(_):
+        raise ValueError("noninteger number")
+
+    def integer(value):
+        n = int(value)
+        if not -MAX_INT <= n <= MAX_INT:
+            raise ValueError("integer bound")
+        return n
+
+    if type(raw) is not bytes or not 0 < len(raw) <= MAX_JSON:
+        raise ValueError("receipt bound")
+    return json.loads(raw.decode("utf-8"), object_pairs_hook=pairs,
+                      parse_int=integer, parse_float=bad, parse_constant=bad)
 
 
-def validate(policy, receipt):
-    """Compare already independently authenticated evidence. Fail closed.
+def termination(value):
+    if not fields(value, ("exit_code", "signal")):
+        return False
+    code, signal = value["exit_code"], value["signal"]
+    return ((number(code, 0, 255) and signal is None) or
+            (code is None and number(signal, 1, 64)))
 
-    This does not prove the reports are true or reserve a run. Policy numeric
-    ceilings must be selected and reviewed before any real capability job.
+
+def validate(policy, raw_receipt, evidence_bytes):
+    """Compare trusted policy and independently acquired evidence bytes only.
+
+    Counter meaning, actual stream digests, authentication, provenance and
+    enforcement are obligations of the external supervisor, not this parser.
     """
     try:
-        binding = policy["binding"]
-        ids = ("repo_id", "pr", "actor_id", "reviewer_id", "environment_id",
-               "run_id", "job_id", "attempt")
-        hashes = ("head", "base", "merge", "workflow_blob", "reservation_commit")
-        if set(binding) != set(ids + hashes + ("ref", "scope", "approval_digest")):
+        if not fields(policy, ("binding", "image", "tools", "limits", "terminations")):
             return False
-        if not all(integer(binding[k]) for k in ids):
+        b = policy["binding"]
+        if not fields(b, IDS + SHAS + ("ref", "scope", "approval_digest")):
             return False
-        if binding["actor_id"] == binding["reviewer_id"] or binding["attempt"] != 1:
+        if not all(number(b[k], 1) for k in IDS) or b["attempt"] != 1 or b["actor_id"] == b["reviewer_id"]:
             return False
-        if not all(sha(binding[k]) for k in hashes) or not digest(binding["approval_digest"]):
+        if not all(hexhash(b[k], 40) for k in SHAS) or not hexhash(b["approval_digest"], 64):
             return False
-        if binding["ref"] != f'refs/pull/{binding["pr"]}/merge' or binding["scope"] != "capability-only":
+        if b["ref"] != f'refs/pull/{b["pr"]}/merge' or b["scope"] != "capability-only":
             return False
-        actual = receipt["binding"]
-        if type(actual) is not dict or actual != binding or any(type(actual[k]) is not int for k in ids):
+        if not fields(policy["tools"], TOOLS) or not all(text(v) for v in policy["tools"].values()):
             return False
-        if receipt["scope_flags"] != {"project_checkout": False, "source_fetch": False,
-                "builder": False, "preview": False, "native": False}:
+        if not hexhash(policy["image"], 64) or not fields(policy["limits"], LIMITS):
             return False
-        if any(type(v) is not bool for v in receipt["scope_flags"].values()):
+        if not all(number(v, 1) for v in policy["limits"].values()):
             return False
-        if receipt["image"] != policy["image"] or not digest(policy["image"]):
+        if not fields(policy["terminations"], PROBES) or not all(termination(v) for v in policy["terminations"].values()):
             return False
-        for key in ("kernel", "systemd", "cgroup"):
-            if type(receipt["tools"][key]) is not str or not receipt["tools"][key]:
+        if any(policy["terminations"][k] != {"exit_code": 0, "signal": None} for k in ("normal", "cpu")):
+            return False
+        r = strict_json(raw_receipt)
+        if not fields(r, ("binding", "scope_flags", "image", "tools", "configured", "effective", "probes", "final_domain_empty", "complete")):
+            return False
+        if canonical(r["binding"]) != canonical(b) or canonical(r["scope_flags"]) != canonical(SCOPE):
+            return False
+        if r["image"] != policy["image"] or r["tools"] != policy["tools"]:
+            return False
+        if any(canonical(r[k]) != canonical(policy["limits"]) for k in ("configured", "effective")):
+            return False
+        if not fields(r["probes"], PROBES) or not fields(evidence_bytes, PROBES):
+            return False
+        if r["complete"] is not True or r["final_domain_empty"] is not True:
+            return False
+        seen = set()
+        for name, (outcome, metric) in PROBES.items():
+            raw = evidence_bytes[name]
+            if not hexhash(r["probes"][name], 64) or type(raw) is not bytes or not 0 < len(raw) <= MAX_JSON:
                 return False
-        configured, effective = receipt["configured"], receipt["effective"]
-        if set(configured) != set(LIMITS) or set(effective) != set(LIMITS):
-            return False
-        if set(policy["limits"]) != set(LIMITS):
-            return False
-        for key in LIMITS:
-            if not all(integer(x) for x in (policy["limits"][key], configured[key], effective[key])):
+            if digest(raw) != r["probes"][name]:
                 return False
-            if configured[key] != policy["limits"][key] or effective[key] != configured[key]:
+            e = strict_json(raw)
+            if raw != canonical(e) or not fields(e, ("probe", "binding_sha256", "domain_id", "outcome", "metric", "before", "after", "termination", "domain_empty", "capture_status", "stdout_bytes", "stderr_bytes", "stdout_sha256", "stderr_sha256")):
                 return False
-        if set(receipt["probes"]) != set(PROBES):
-            return False
-        for key, outcome in PROBES.items():
-            p = receipt["probes"][key]
-            if p["outcome"] != outcome or p["domain_empty"] is not True or not digest(p["evidence_digest"]):
+            if e["probe"] != name or e["binding_sha256"] != digest(canonical(b)):
                 return False
-        if receipt["final_domain_empty"] is not True or receipt["complete"] is not True:
-            return False
+            domain = e["domain_id"]
+            if not text(domain) or domain in seen:
+                return False
+            seen.add(domain)
+            if e["outcome"] != outcome or e["metric"] != metric or e["domain_empty"] is not True:
+                return False
+            if not number(e["before"]) or not number(e["after"]) or e["after"] <= e["before"]:
+                return False
+            if not termination(e["termination"]) or e["termination"] != policy["terminations"][name]:
+                return False
+            if e["capture_status"] != ("limit_rejected" if name == "output" else "complete"):
+                return False
+            if not all(number(e[k]) for k in ("stdout_bytes", "stderr_bytes")):
+                return False
+            if e["stdout_bytes"] + e["stderr_bytes"] > policy["limits"]["stream_bytes"]:
+                return False
+            if not all(hexhash(e[k], 64) for k in ("stdout_sha256", "stderr_sha256")):
+                return False
         return True
-    except (KeyError, TypeError, ValueError, AttributeError):
+    except (KeyError, TypeError, ValueError, AttributeError, RecursionError, OverflowError):
         return False
