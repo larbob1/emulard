@@ -5,8 +5,8 @@ import hashlib
 from pathlib import Path
 
 PREIMAGE = "068d75f2a8a50b7a4f0ec7a45e9c849c657bcde1"
-FIXTURE = "b657f9907dbfe421ceb739355cf9c001f8081cb6"
-POSTIMAGE = "0a13f97606e2e5a8ad04966ff48653c2ac3d46d3"
+FIXTURE = "e5b85a0a7139b4681655c59f73b9942a530d66ad"
+POSTIMAGE = "0e61d4f1fa3e617ca007128fce96d39ee6a5f0d4"
 LEAF = Path("crates/victory-hle/src/modules/xasync.rs")
 EDITS = [
   [
