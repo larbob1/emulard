@@ -116,10 +116,34 @@ mod ai2_q0_draft {
         });
     }
 
-    fn finish(expected: Option<Receipt>) {
+    fn finish(expected: Option<Receipt>) -> Option<Receipt> {
         let slot = SLOT.with(|s| s.replace(None)).expect("armed receipt slot");
         assert!(!slot.overflow);
         assert_eq!(slot.committed, expected);
+        slot.committed
+    }
+
+    // Sample independent post-return counts after all actual call guards
+    // ended. Each sample has its own existing guard; this is not a joint
+    // atomic snapshot or a global quiescence claim.
+    fn report(case: &str, q: usize, observed: Option<Receipt>, marked: Option<usize>) {
+        let held_len = { lock(&queue(q as This).held).len() };
+        let waiting_len = { lock(&WAITING).len() };
+        assert_eq!(held_len, 0);
+        assert_eq!(waiting_len, 0);
+        if let Some(n) = marked {
+            assert_eq!(n, 0);
+        }
+        let marked_text = marked.map(|n| n.to_string()).unwrap_or_else(|| "-".into());
+        match observed {
+            Some(r) => println!(
+                "AI2_Q0 case={} present=1 site={:?} running_removed={} empty_after={} before={} after={} held_len={} waiting_len={} marked_len={}",
+                case, r.site, u8::from(r.running_removed), u8::from(r.empty_after),
+                r.before, r.after, held_len, waiting_len, marked_text),
+            None => println!(
+                "AI2_Q0 case={} present=0 site=- running_removed=- empty_after=- before=- after=- held_len={} waiting_len={} marked_len={}",
+                case, held_len, waiting_len, marked_text),
+        }
     }
 
     // Requires independently reviewed launcher: exact single ignored
@@ -148,10 +172,11 @@ mod ai2_q0_draft {
         joined.marked.push(q);
         arm(q);
         send_joined(&mut joined);
-        finish(Some(Receipt {
+        let observed = finish(Some(Receipt {
             site: Site::Joined, running_removed: true,
             empty_after: true, before: 1, after: 0,
         }));
+        report("joined_present", q, observed, Some(joined.marked.len()));
         assert!(joined.marked.is_empty());
         assert!(lock(&queue(q as This).held).is_empty());
         assert!(lock(&WAITING).is_empty());
@@ -161,10 +186,12 @@ mod ai2_q0_draft {
         joined.marked.push(q);
         arm(q);
         send_joined(&mut joined);
-        finish(Some(Receipt {
+        let observed = finish(Some(Receipt {
             site: Site::Joined, running_removed: false,
             empty_after: true, before: 0, after: 0,
         }));
+        assert!(lock(&queue(q as This).held).is_empty());
+        report("joined_absent", q, observed, Some(joined.marked.len()));
         assert!(joined.marked.is_empty());
         assert!(lock(&WAITING).is_empty());
 
@@ -177,18 +204,22 @@ mod ai2_q0_draft {
         assert_eq!(lock(&WAITING).as_slice(), &[q]);
         arm(q);
         release_held_now(true);
-        finish(Some(Receipt {
+        let observed = finish(Some(Receipt {
             site: Site::Drain, running_removed: false,
             empty_after: true, before: 1, after: 0,
         }));
+        report("forced_drain", q, observed, None);
         assert!(lock(&queue(q as This).held).is_empty());
         assert!(lock(&WAITING).is_empty());
 
-        // Absent registry takes the real early return; no retain receipt.
+        // Empty registry: only no retain observed, not a positive
+        // instrumented early-return or global scanner-quiescence witness.
         arm(q);
         release_held_now(true);
-        finish(None);
+        let observed = finish(None);
+        assert!(lock(&queue(q as This).held).is_empty());
         assert!(lock(&WAITING).is_empty());
+        report("empty_registry", q, observed, None);
     }
 }
 """
@@ -206,11 +237,26 @@ def proposed_bytes(source):
     text = source.decode("utf-8", errors="strict")
     if "mod ai2_q0_draft" in text:
         raise ValueError("fixture already present")
-    for old, new in ((JOINED, JOINED_DRAFT), (DRAIN, DRAIN_DRAFT)):
+    anchors = ((JOINED, JOINED_DRAFT), (DRAIN, DRAIN_DRAFT))
+    for old, new in anchors:
         if text.count(old) != 1:
             raise ValueError("ambiguous or missing exact anchor")
         text = text.replace(old, new, 1)
-    return (text + FIXTURE).encode("utf-8")
+    candidate = text + FIXTURE
+    if (candidate.count("mod ai2_q0_draft") != 1
+            or FIXTURE.count("#[test]") != 1
+            or FIXTURE.count("#[ignore =") != 1
+            or FIXTURE.count("fn q0_joined_and_empty_drain_membership()") != 1):
+        raise ValueError("unexpected fixture roster")
+    # Verify exact inverse, including original line endings and bytes.
+    reverse = candidate[:-len(FIXTURE)]
+    for old, new in reversed(anchors):
+        if reverse.count(new) != 1:
+            raise ValueError("ambiguous inverse anchor")
+        reverse = reverse.replace(new, old, 1)
+    if reverse.encode("utf-8") != source:
+        raise ValueError("nonreversible fixture proposal")
+    return candidate.encode("utf-8")
 
 
 def main(argv):
