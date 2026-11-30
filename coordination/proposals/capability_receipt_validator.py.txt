@@ -1,0 +1,79 @@
+"""Inert capability evidence validator. No execution or authentication."""
+import re
+
+LIMITS = ("memory_bytes", "tasks", "cpu_quota_us", "cpu_period_us",
+          "wall_ms", "writable_bytes", "stream_bytes")
+PROBES = {
+    "normal": "completed", "memory": "limit_observed", "tasks": "limit_observed",
+    "cpu": "throttle_observed", "disk": "limit_observed",
+    "output": "limit_observed", "wall": "timeout_observed",
+}
+
+
+def integer(value):
+    return type(value) is int and value > 0
+
+
+def digest(value):
+    return type(value) is str and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
+def sha(value):
+    return type(value) is str and re.fullmatch(r"[0-9a-f]{40}", value) is not None
+
+
+def validate(policy, receipt):
+    """Compare already independently authenticated evidence. Fail closed.
+
+    This does not prove the reports are true or reserve a run. Policy numeric
+    ceilings must be selected and reviewed before any real capability job.
+    """
+    try:
+        binding = policy["binding"]
+        ids = ("repo_id", "pr", "actor_id", "reviewer_id", "environment_id",
+               "run_id", "job_id", "attempt")
+        hashes = ("head", "base", "merge", "workflow_blob", "reservation_commit")
+        if set(binding) != set(ids + hashes + ("ref", "scope", "approval_digest")):
+            return False
+        if not all(integer(binding[k]) for k in ids):
+            return False
+        if binding["actor_id"] == binding["reviewer_id"] or binding["attempt"] != 1:
+            return False
+        if not all(sha(binding[k]) for k in hashes) or not digest(binding["approval_digest"]):
+            return False
+        if binding["ref"] != f'refs/pull/{binding["pr"]}/merge' or binding["scope"] != "capability-only":
+            return False
+        actual = receipt["binding"]
+        if type(actual) is not dict or actual != binding or any(type(actual[k]) is not int for k in ids):
+            return False
+        if receipt["scope_flags"] != {"project_checkout": False, "source_fetch": False,
+                "builder": False, "preview": False, "native": False}:
+            return False
+        if any(type(v) is not bool for v in receipt["scope_flags"].values()):
+            return False
+        if receipt["image"] != policy["image"] or not digest(policy["image"]):
+            return False
+        for key in ("kernel", "systemd", "cgroup"):
+            if type(receipt["tools"][key]) is not str or not receipt["tools"][key]:
+                return False
+        configured, effective = receipt["configured"], receipt["effective"]
+        if set(configured) != set(LIMITS) or set(effective) != set(LIMITS):
+            return False
+        if set(policy["limits"]) != set(LIMITS):
+            return False
+        for key in LIMITS:
+            if not all(integer(x) for x in (policy["limits"][key], configured[key], effective[key])):
+                return False
+            if configured[key] != policy["limits"][key] or effective[key] != configured[key]:
+                return False
+        if set(receipt["probes"]) != set(PROBES):
+            return False
+        for key, outcome in PROBES.items():
+            p = receipt["probes"][key]
+            if p["outcome"] != outcome or p["domain_empty"] is not True or not digest(p["evidence_digest"]):
+                return False
+        if receipt["final_domain_empty"] is not True or receipt["complete"] is not True:
+            return False
+        return True
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return False
