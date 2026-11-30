@@ -109,6 +109,13 @@ mod ai2_q5_hold_draft {
         // required isolated process has no scanner or competing workers.
         // No COM final-release path is exercised by this fixture.
         unsafe { drop(Box::from_raw(q)); }
+
+        // Emit only observed scalar facts after all guards and Box drop.
+        // No address output, no post-free pointer use, no COM claim.
+        println!("AI2_Q5 null_result={} null_calls={} empty_result={} empty_calls={} empty_after={} tail_result={} tail_calls={} exact_tail={} initial_members={} empty_members={} final_members={} raw_box_drop_complete=1",
+            u8::from(null_result), null_calls, u8::from(empty_result), empty_calls,
+            u8::from(empty_after), u8::from(tail_result), tail_calls,
+            u8::from(exact_tail), initial_members, empty_members, final_members);
     }
 }
 """
@@ -126,7 +133,13 @@ def proposed_bytes(source):
     if b"mod ai2_q5_hold_draft" in source:
         raise ValueError("already contains fixture")
     source.decode("utf-8", errors="strict")
-    return source + FIXTURE.encode("utf-8")
+    candidate = source + FIXTURE.encode("utf-8")
+    if not candidate.startswith(source) or candidate.count(b"mod ai2_q5_hold_draft") != 1:
+        raise ValueError("not an append-only single-fixture proposal")
+    appended = candidate[len(source):]
+    if appended.count(b"#[test]") != 1 or appended.count(b"#[ignore =") != 1:
+        raise ValueError("unexpected ignored test roster")
+    return candidate
 
 
 def main(argv):
