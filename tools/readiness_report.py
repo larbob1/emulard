@@ -78,7 +78,6 @@ def summarize_readiness(lines, skip=0):
               "feedback_receipt_quality": {"valid": 0, "missing": 0, "invalid": 0,
                                            "inconsistent": 0},
               "directory_capacity_reports": 0}
-    submission = {"host_wait_warning_reports": 0}
     def observed():
         for line in lines:
             line = ANSI.sub("", line)
@@ -134,10 +133,6 @@ def summarize_readiness(lines, skip=0):
                     memory["reported_dirty_pages"] = None
             if "no number left for another copy" in line:
                 memory["directory_capacity_reports"] += 1
-            # The synchronous host submit warning covers Signal/event setup
-            # errors, not the unchecked OS wait result or semantic delivery.
-            if "host submission not waited for" in line:
-                submission["host_wait_warning_reports"] += 1
             yield line
     frame = summarize(observed(), skip)
     return {
@@ -145,7 +140,7 @@ def summarize_readiness(lines, skip=0):
         "translation_warning_counts": counts,
         "builder": builder,
         "memory": memory,
-        "submission": submission,
+        "submission": {"host_wait_warning_reports": frame["host_wait_warning_reports"]},
         "note": ("Counts of observed log messages, not unique shaders or proof of correctness. "
                  "Warnings may be rate-limited; missing messages are not evidence of success. "
                  "Missing-page totals sum only fully numeric observed fault warnings; null means "

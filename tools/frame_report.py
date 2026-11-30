@@ -8,6 +8,21 @@ from pathlib import Path
 import re
 from statistics import median
 
+HOST_WAIT_WARNING = "host submission not waited for"
+ANSI_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+
+def host_wait_warning(line):
+    return HOST_WAIT_WARNING in ANSI_ESCAPE.sub("", line)
+
+def host_wait_evidence(report):
+    """Allowlist numeric observed-line counts; never forward malformed payloads."""
+    if "host_wait_warning_reports" not in report:
+        return None, "missing"
+    value = report["host_wait_warning_reports"]
+    if type(value) is not int or value < 0:
+        return None, "invalid"
+    return value, "valid"
+
 NUMBER = r"[0-9]+(?:\.[0-9]+)?"
 PATTERN = re.compile(
     rf"(?P<fps>{NUMBER}) fps, (?P<frame>{NUMBER}) ms/frame "
@@ -250,6 +265,7 @@ def summarize(lines, skip=0, skip_frame_batches=0, target_fps=10):
     rows = []
     seen = invalid_intervals = skipped_intervals = 0
     shader_drop_warning_lines = 0
+    host_wait_warning_reports = 0
     dirty_observation = {"message_lines": 0, "invalid_records": 0, "paths": {}}
     library_init = {"message_lines": 0, "invalid_records": 0, "phases": {}}
     remaps, aliases, long_frames = [], [], []
@@ -265,6 +281,8 @@ def summarize(lines, skip=0, skip_frame_batches=0, target_fps=10):
     usual_remaining = long_remaining = 0
     seen_long_numbers = set()
     for line in lines:
+        if host_wait_warning(line):
+            host_wait_warning_reports += 1
         if SHADER_DROP_WARNING in line:
             shader_drop_warning_lines += 1
         update_dirty_observation(dirty_observation, line)
@@ -347,6 +365,8 @@ def summarize(lines, skip=0, skip_frame_batches=0, target_fps=10):
     }
     detailed = {"individual_frame_times": actual,
                 "shader_translation_drop_warning_lines": shader_drop_warning_lines,
+                "host_wait_warning_reports": host_wait_warning_reports,
+                "host_wait_warning_note": "Observed matching lines across all supplied input, including warmup. Zero is not proof of successful retirement; unchecked OS wait results and semantic delivery are not covered. Not a submission count or failure rate.",
                 "dirty_observation": dirty_observation,
                 "pipeline_library_init": library_init,
                 "pipeline_library_init_note": "Diagnostic-only failure records, including warmup. Phase 0 Device1 query, 1 empty library creation, 2 Library1 query. Latest signed i32 code per phase; missing phase unavailable, absence not success. No driver cause or cache behavior inferred.",

@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 
 from benchmark_pairs import read_distinct_log
+from frame_report import host_wait_evidence
 
 MILESTONES = (5, 10, 20, 30)
 CONFIG_FIELDS = ("revision", "platform", "driver", "hardware", "profile", "scene",
@@ -69,6 +70,8 @@ def run_evidence(run, report):
         # Translation failures may concern unused/optional shaders. Do not
         # infer executed required draws, but do not certify this trial either.
         reasons.append("shader_translation_drop_warning_observed")
+    # Observation only: milestone policy is unchanged pending separate review.
+    host_wait_warnings, host_wait_quality = host_wait_evidence(report)
     dirty = report.get("dirty_observation")
     dirty_lines = dirty.get("message_lines") if isinstance(dirty, dict) else None
     if type(dirty_lines) is not int or dirty_lines < 0:
@@ -107,6 +110,8 @@ def run_evidence(run, report):
         "p99_ms": p99,
         "reported_drop_intervals": drops,
         "shader_translation_drop_warning_lines": shader_warnings,
+        "host_wait_warning_reports": host_wait_warnings,
+        "host_wait_warning_quality": host_wait_quality,
         "dirty_observation_message_lines": dirty_lines,
         "pipeline_library_init_message_lines": library_lines,
         "evidence_issues": reasons,

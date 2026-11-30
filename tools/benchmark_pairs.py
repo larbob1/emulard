@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 from statistics import median
 from math import isfinite
-from frame_report import compare, summarize
+from frame_report import compare, summarize, host_wait_evidence
 
 def aggregate(pairs, visible=False):
     results = []
@@ -20,6 +20,8 @@ def aggregate(pairs, visible=False):
         af, bf = (report["individual_frame_times"] for report in (baseline, candidate))
         ad = baseline.get("intervals_with_dropped_draws")
         bd = candidate.get("intervals_with_dropped_draws")
+        aw, aq = host_wait_evidence(baseline)
+        bw, bq = host_wait_evidence(candidate)
         results.append({
             "baseline_ms": a["frame"] if a else None,
             "candidate_ms": b["frame"] if b else None,
@@ -31,6 +33,10 @@ def aggregate(pairs, visible=False):
             "candidate_drop_intervals": bd,
             "baseline_shader_translation_drop_warning_lines": baseline.get("shader_translation_drop_warning_lines"),
             "candidate_shader_translation_drop_warning_lines": candidate.get("shader_translation_drop_warning_lines"),
+            "baseline_host_wait_warning_reports": aw,
+            "baseline_host_wait_warning_quality": aq,
+            "candidate_host_wait_warning_reports": bw,
+            "candidate_host_wait_warning_quality": bq,
             "baseline_drop_interval_fraction": ad / baseline["samples"] if baseline["samples"] else None,
             "candidate_drop_interval_fraction": bd / candidate["samples"] if candidate["samples"] else None,
             "baseline_intervals": baseline["samples"],
@@ -73,6 +79,8 @@ def aggregate(pairs, visible=False):
             (r["candidate_shader_translation_drop_warning_lines"] or 0) > 0 for r in results),
         "candidate_pairs_with_unknown_shader_warning_counts": sum(
             r["candidate_shader_translation_drop_warning_lines"] is None for r in results),
+        "candidate_pairs_with_host_wait_warnings": sum(r["candidate_host_wait_warning_quality"] == "valid" and r["candidate_host_wait_warning_reports"] > 0 for r in results),
+        "candidate_pairs_with_unknown_host_wait_counts": sum(r["candidate_host_wait_warning_quality"] != "valid" for r in results),
         "at_least_three_pairs": len(results) >= 3,
         "at_least_three_usable_interval_pairs": len(intervals) >= 3,
         "at_least_three_usable_individual_pairs": len(frames) >= 3,
