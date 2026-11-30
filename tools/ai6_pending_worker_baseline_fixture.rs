@@ -33,11 +33,16 @@ mod ai6_pending_worker_baseline {
     pub(super) const REGISTRY_REMOVED: usize = 18;
     pub(super) const CANCEL_PROVIDER: usize = 19;
     const WORKER_JOINED: usize = 20;
+    const GATE_RELEASE_REQUEST: usize = 21;
+    const GATE_RECEIVED: usize = 22;
+    const FINAL_EMPTY: usize = 23;
 
     // Reservation is not publication: zero is uncommitted. Readers only
-    // sample after confirmed worker join and caller-driven dispatch.
+    // sample after join or while the only worker is proven gated and the
+    // harness has returned from synchronous cancel and manual dispatch.
     pub(super) struct Sidecar {
         expected: usize,
+        expected_block: usize,
         next: AtomicUsize,
         slots: [AtomicUsize; CAP],
         overflow: AtomicBool,
@@ -45,9 +50,9 @@ mod ai6_pending_worker_baseline {
         worker: Mutex<Option<JoinHandle<()>>>,
     }
     impl Sidecar {
-        fn new(expected: usize) -> Arc<Self> {
+        fn new(expected: usize, expected_block: usize) -> Arc<Self> {
             Arc::new(Self {
-                expected, next: AtomicUsize::new(0),
+                expected, expected_block, next: AtomicUsize::new(0),
                 slots: std::array::from_fn(|_| AtomicUsize::new(0)),
                 overflow: AtomicBool::new(false), dropped: AtomicBool::new(false),
                 worker: Mutex::new(None),
@@ -79,10 +84,12 @@ mod ai6_pending_worker_baseline {
             true
         }
         pub(super) fn keep_worker(&self, worker: JoinHandle<()>) {
-            *self.worker.lock().unwrap() = Some(worker);
+            let mut slot = self.worker.lock().unwrap_or_else(|_| fatal());
+            require(slot.is_none());
+            *slot = Some(worker);
         }
         fn join_worker(&self) {
-            let Some(worker) = self.worker.lock().unwrap().take() else { fatal() };
+            let Some(worker) = self.worker.lock().unwrap_or_else(|_| fatal()).take() else { fatal() };
             let until = Instant::now() + LIMIT;
             while !worker.is_finished() {
                 if Instant::now() >= until { fatal(); }
@@ -121,12 +128,20 @@ mod ai6_pending_worker_baseline {
     }
     // Future individually selected disposable-process fixture only. Fail
     // closed before unwinding any live block or callback context.
-    fn fatal() -> ! { std::process::abort() }
+    #[track_caller]
+    fn fatal() -> ! {
+        // Best-effort diagnostics; never a runtime/title terminal policy.
+        eprintln!("AI6_BASELINE_FAILURE at {}", std::panic::Location::caller());
+        std::process::abort()
+    }
+    #[track_caller]
     fn require(ok: bool) { if !ok { fatal(); } }
 
-    extern "system" fn completed(_: *mut AsyncBlock) {
-        event(CALLBACK_ENTER);
-        event(CALLBACK_EXIT);
+    extern "system" fn completed(block: *mut AsyncBlock) {
+        let Some(s) = current() else { fatal() };
+        require(block as usize == s.expected_block);
+        s.event(CALLBACK_ENTER);
+        s.event(CALLBACK_EXIT);
     }
     static IDENTITY: u8 = 0;
     fn count(events: &[usize], kind: usize) -> usize {
@@ -140,20 +155,29 @@ mod ai6_pending_worker_baseline {
     }
 
     fn run(expected: usize, result: Result<Vec<u8>, HRESULT>, wanted: HRESULT, payload: &[u8]) {
-        let sidecar = Sidecar::new(expected);
-        let _scope = Scope::enter(Some(sidecar.clone()));
+        // A panic cannot reclaim the live block: run_inner holds a raw Box
+        // until confirmed join and final drain. An isolated-process runner
+        // must enforce an external deadline, including synchronous APIs.
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_inner(expected, result, wanted, payload)
+        })).is_err() { fatal(); }
+    }
+
+    fn run_inner(expected: usize, result: Result<Vec<u8>, HRESULT>, wanted: HRESULT, payload: &[u8]) {
         let mut q = std::ptr::null();
         require(XTaskQueueCreate(0, 0, &mut q) == S_OK && !q.is_null());
-        let mut block = Box::new(AsyncBlock {
+        let ptr = Box::into_raw(Box::new(AsyncBlock {
             queue: q, context: std::ptr::null_mut(), callback: Some(completed), internal: [0;4],
-        });
-        let ptr: *mut AsyncBlock = &mut *block;
+        }));
+        let sidecar = Sidecar::new(expected, ptr as usize);
+        let _scope = Scope::enter(Some(sidecar.clone()));
         let id = (&raw const IDENTITY).cast();
         let (entered_tx, entered_rx) = mpsc::sync_channel(1);
         let (go_tx, go_rx) = mpsc::sync_channel(1);
         require(pending_with(ptr, id, move || {
             event(WORK_ENTER);
             if entered_tx.send(()).is_err() || go_rx.recv_timeout(LIMIT).is_err() { fatal(); }
+            event(GATE_RECEIVED);
             event(WORK_RETURN);
             result
         }) == S_OK);
@@ -163,13 +187,26 @@ mod ai6_pending_worker_baseline {
             XAsyncCancel(ptr);
             require(XAsyncGetStatus(ptr, false) == E_ABORT);
             require(sidecar.dropped.load(Ordering::Acquire));
+            require(call(ptr).is_none());
+            // Old abort callback must EXIT while the worker is still gated.
+            require(XTaskQueueDispatch(q, COMPLETION, 0));
+            event(DISPATCH_TRUE);
+            let gated = sidecar.journal();
+            for kind in [SUBMIT_OK_MANUAL, CALLBACK_ENTER, CALLBACK_EXIT, DISPATCH_TRUE] {
+                once(&gated, kind);
+            }
+            require(count(&gated, WORK_RETURN) == 0 && count(&gated, GATE_RECEIVED) == 0);
+            require(count(&gated, SUBMIT_OK_OTHER) == 0 && count(&gated, INLINE_FALLBACK) == 0);
         }
+        event(GATE_RELEASE_REQUEST);
         require(go_tx.send(()).is_ok());
         sidecar.join_worker(); // actual thread retirement, not suppression
         event(WORKER_JOINED);
         require(XAsyncGetStatus(ptr, false) == wanted);
-        require(XTaskQueueDispatch(q, COMPLETION, 0));
-        event(DISPATCH_TRUE);
+        if expected == 0 {
+            require(XTaskQueueDispatch(q, COMPLETION, 0));
+            event(DISPATCH_TRUE);
+        }
         // No monitors, other dispatchers, shared ports, or outstanding
         // producers. Queue remains live and not terminated.
         require(!XTaskQueueDispatch(q, COMPLETION, 0));
@@ -194,10 +231,14 @@ mod ai6_pending_worker_baseline {
             require(output[used..].iter().all(|&v| v == 0xa5));
         }
         require(call(ptr).is_none());
+        // Distinct final observation after result retrieval/cleanup.
+        require(!XTaskQueueDispatch(q, COMPLETION, 0));
+        event(FINAL_EMPTY);
         let events = sidecar.journal();
-        for kind in [WORK_ENTER, WORK_RETURN, WORKER_JOINED, REGISTRY_REMOVED,
-                     CLEANUP_ENTER, DROP_DONE, PUBLISH, SUBMIT_OK_MANUAL,
-                     CALLBACK_ENTER, CALLBACK_EXIT, DISPATCH_TRUE, DISPATCH_EMPTY] {
+        for kind in [WORK_ENTER, GATE_RELEASE_REQUEST, GATE_RECEIVED, WORK_RETURN,
+                     WORKER_JOINED, REGISTRY_REMOVED, CLEANUP_ENTER, DROP_DONE,
+                     PUBLISH, SUBMIT_OK_MANUAL, CALLBACK_ENTER, CALLBACK_EXIT,
+                     DISPATCH_TRUE, DISPATCH_EMPTY, FINAL_EMPTY] {
             once(&events, kind);
         }
         for kind in [SUBMIT_OK_OTHER, INLINE_FALLBACK, UNEXPECTED_SUPPRESSION] {
@@ -205,8 +246,17 @@ mod ai6_pending_worker_baseline {
         }
         before(&events, REGISTRY_REMOVED, CLEANUP_ENTER);
         before(&events, CLEANUP_ENTER, DROP_DONE);
+        before(&events, WORK_ENTER, GATE_RELEASE_REQUEST);
+        before(&events, GATE_RELEASE_REQUEST, GATE_RECEIVED);
+        before(&events, GATE_RECEIVED, WORK_RETURN);
         before(&events, WORK_RETURN, WORKER_JOINED);
-        before(&events, WORKER_JOINED, CALLBACK_ENTER);
+        before(&events, PUBLISH, SUBMIT_OK_MANUAL);
+        before(&events, WORKER_JOINED, DISPATCH_EMPTY);
+        before(&events, DISPATCH_EMPTY, FINAL_EMPTY);
+        before(&events, DROP_DONE, FINAL_EMPTY);
+        if wanted < 0 || payload.is_empty() {
+            before(&events, DROP_DONE, PUBLISH);
+        }
         require(count(&events, CANCEL_PROVIDER) == if expected == 0 { 0 } else { 1 });
         before(&events, CALLBACK_ENTER, CALLBACK_EXIT);
         before(&events, SUBMIT_OK_MANUAL, CALLBACK_ENTER);
@@ -219,19 +269,26 @@ mod ai6_pending_worker_baseline {
             require(count(&events, if expected == EXPECT_OK { ATTEMPT_ERR } else { ATTEMPT_OK }) == 0);
             before(&events, CANCEL_PROVIDER, REGISTRY_REMOVED);
             before(&events, DROP_DONE, WORK_RETURN);
+            before(&events, CALLBACK_EXIT, GATE_RELEASE_REQUEST);
+            before(&events, DISPATCH_TRUE, GATE_RELEASE_REQUEST);
             before(&events, WORK_RETURN, attempt);
             before(&events, attempt, EXPECTED_SUPPRESSION);
+            before(&events, EXPECTED_SUPPRESSION, WORKER_JOINED);
         } else {
             for kind in [EXPECTED_SUPPRESSION, ATTEMPT_OK, ATTEMPT_ERR] {
                 require(count(&events, kind) == 0);
             }
+            before(&events, WORKER_JOINED, CALLBACK_ENTER);
             if !payload.is_empty() {
-                before(&events, GET_RESULT, CLEANUP_ENTER);
+                before(&events, CALLBACK_EXIT, GET_RESULT);
+                before(&events, GET_RESULT, REGISTRY_REMOVED);
             }
         }
         XTaskQueueCloseHandle(q);
         // No workers, registry entry or queued callback remains.
-        drop(block);
+        // SAFETY: this is the original private Box; registry absent,
+        // actual worker joined, callback dispatched and final drain empty.
+        unsafe { drop(Box::from_raw(ptr)); }
         eprintln!("AI6_BASELINE_WITNESS expected={expected} status={wanted:#x} size={size} used={used} output={output:02x?} worker_joined=true journal={events:?}");
     }
 
