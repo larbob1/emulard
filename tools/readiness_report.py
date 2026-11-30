@@ -24,13 +24,9 @@ REASONS = {
     "relative_register": ("relative VGPR", "relative register", "relative vgpr"),
 }
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
-DIRTY = re.compile(r"\bdirty_pages=(\d+)\b")
 
-def number(pattern, line):
-    match = pattern.search(line)
-    if match and len(match[1]) <= 12:
-        return int(match[1])
-    return None
+# Legacy lighting-memory fault_pages excludes the reserved final page.
+MAX_DIRTY_PAGES_PER_FEEDBACK = (1 << 21) - 1
 
 def numeric_field(line, key):
     # Count assignments, not only successful numeric matches. One valid
@@ -77,7 +73,8 @@ def summarize_readiness(lines, skip=0):
                "unusable_numeric_reports": 0}
     memory = {"fault_reports": 0, "reported_missing_pages": None,
               "fault_numeric_reports": {"valid": 0, "missing": 0, "invalid": 0},
-              "completed_feedback_reports": 0, "reported_dirty_pages": 0,
+              "completed_feedback_reports": 0, "reported_dirty_pages": None,
+              "dirty_numeric_reports": {"valid": 0, "missing": 0, "invalid": 0},
               "directory_capacity_reports": 0}
     def observed():
         for line in lines:
@@ -109,7 +106,17 @@ def summarize_readiness(lines, skip=0):
                     memory["reported_missing_pages"] = None
             if "completed raw memory feedback" in line:
                 memory["completed_feedback_reports"] += 1
-                memory["reported_dirty_pages"] += number(DIRTY, line) or 0
+                pages, quality = numeric_field(line, "dirty_pages")
+                # The producer can report zero dirty targets when missing
+                # pages exist. Its per-drain HashSet excludes the reserved page.
+                if quality == "valid" and pages > MAX_DIRTY_PAGES_PER_FEEDBACK:
+                    quality = "invalid"
+                quality_counts = memory["dirty_numeric_reports"]
+                quality_counts[quality] += 1
+                if quality == "valid" and not (quality_counts["invalid"] or quality_counts["missing"]):
+                    memory["reported_dirty_pages"] = (memory["reported_dirty_pages"] or 0) + pages
+                else:
+                    memory["reported_dirty_pages"] = None
             if "no number left for another copy" in line:
                 memory["directory_capacity_reports"] += 1
             yield line
@@ -123,6 +130,9 @@ def summarize_readiness(lines, skip=0):
                  "Warnings may be rate-limited; missing messages are not evidence of success. "
                  "Missing-page totals sum only fully numeric observed fault warnings; null means "
                  "unobserved or incomplete, not zero. Repeated pages are not deduplicated. "
+                 "Dirty-page totals likewise require complete numeric feedback messages; "
+                 "zero is valid for a missing-only drain, and counts are not unique across drains "
+                 "or proof of actual byte changes or full write coverage. "
                  "Builder state is the latest observed message, not a live state query; "
                  "a ready builder report means pipelines exist, not that their results are valid. "
                  "Unconditional shutdown has no pipeline count; stale counts are cleared.")
