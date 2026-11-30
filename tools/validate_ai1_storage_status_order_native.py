@@ -204,7 +204,23 @@ modules::xmem::tile_replay::tile_replay_captured_ranges: test""".splitlines())
 def lf(data):
     return data.replace(b"\r\n", b"\n")
 
+def cargo_home():
+    # Relative paths resolve against Cargo's subprocess cwd, not this
+    # runner's cwd. Reject ambiguous explicit overrides before invocation.
+    configured = os.environ.get("CARGO_HOME")
+    if configured is None:
+        home = Path.home() / ".cargo"
+    else:
+        if not configured or not Path(configured).is_absolute():
+            raise ValueError("CARGO_HOME must be an absolute nonempty path")
+        home = Path(configured)
+    if not home.is_absolute():
+        raise ValueError("Cargo home must be absolute")
+    return home.resolve()
+
+
 def clean_env():
+    home = cargo_home()
     # Reject ambient build overrides instead of silently certifying an unknown profile.
     explicit = {"RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "RUSTC", "RUSTC_WRAPPER",
                 "RUSTC_WORKSPACE_WRAPPER", "RUSTUP_TOOLCHAIN", "CARGO_INCREMENTAL",
@@ -214,14 +230,16 @@ def clean_env():
     if any(k.upper() in explicit or k.upper().startswith(("CARGO_PROFILE_", "CARGO_TARGET_"))
            for k in os.environ if k.upper() not in ("CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR")):
         raise ValueError("unexpected ambient compiler/profile/target override")
-    return {k:v for k,v in os.environ.items()
-            if not k.upper().startswith(("VICTORY_", "RUST_TEST_", "AI5_", "AI6_"))
-            and k.upper() not in ("CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR")}
+    env = {k:v for k,v in os.environ.items()
+           if not k.upper().startswith(("VICTORY_", "RUST_TEST_", "AI5_", "AI6_"))
+           and k.upper() not in ("CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_HOME")}
+    env["CARGO_HOME"] = str(home)
+    return env
 
 def verify_cargo_config(target):
     # Cargo searches ancestor .cargo directories and CARGO_HOME. The only
     # permitted config file here is the already pinned checkout config.toml.
-    home = Path(os.environ.get("CARGO_HOME") or (Path.home() / ".cargo")).resolve()
+    home = cargo_home()
     allowed = (target / ".cargo/config.toml").resolve()
     directories = {home, *(p / ".cargo" for p in (target, *target.parents))}
     for directory in directories:
