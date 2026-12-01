@@ -4,8 +4,12 @@ No entry point, subprocess creation, signals, privileges, or authorization.
 Caller owns verified containment, pipe creation, descriptor closure, process
 exit, independently bounded cleanup and all aggregate job/evidence budgets.
 EOF does not establish process exit or descendant quiescence.
+The supervisor creates anonymous pipes, retains exclusive stable ownership
+of each read endpoint and verifies that no unintended writer/reader copies
+exist. This component cannot establish that provenance or ownership.
 """
 from dataclasses import dataclass
+import fcntl
 import hashlib
 import os
 import selectors
@@ -27,6 +31,8 @@ class Capture:
     observed_excess_bytes: int
 
     def metadata(self):
+        # Raw capture observations, NOT the rev2 receipt schema. Retain
+        # EOF/excess fields; do not discard them to satisfy a validator.
         # Digests are for retained bytes only; never claim total attempted
         # output on a rejected or incomplete capture.
         return {
@@ -58,6 +64,15 @@ def collect(stdout_fd, stderr_fd, *, cap, deadline_ns):
     Reads consume at most cap+1 bytes across both streams. The extra byte
     is observed but not retained; reaching exactly cap is not a rejection
     unless a further byte is actually observed. No caller-supplied code.
+
+    Contract: the caller must keep both descriptors open and unchanged for
+    the full call, with no concurrent reader, descriptor reuse or flag
+    mutation. Local checks are necessary, not proof of anonymous-pipe
+    provenance or exclusive ownership. Any raised exception means capture
+    evidence unavailable: the caller must fail closed, independently clean
+    up the domain, and must not fabricate a Capture, EOF or zero-byte receipt.
+    Returned noncomplete results preserve observed prefixes only. The cap
+    limits retained payload, not Python allocation or aggregate evidence.
     """
     if (type(cap) is not int or not 1 <= cap <= MAX_CAP
             or type(deadline_ns) is not int
@@ -70,8 +85,12 @@ def collect(stdout_fd, stderr_fd, *, cap, deadline_ns):
     identities = set()
     for fd in fds:
         info = os.fstat(fd)
-        if not stat.S_ISFIFO(info.st_mode) or os.get_blocking(fd):
-            raise ValueError("expected nonblocking pipe")
+        flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+        if (not stat.S_ISFIFO(info.st_mode)
+                or (flags & os.O_ACCMODE) != os.O_RDONLY
+                or not (flags & os.O_NONBLOCK)
+                or (flags & getattr(os, "O_PATH", 0))):
+            raise ValueError("expected read-only nonblocking pipe endpoint")
         identities.add((info.st_dev, info.st_ino))
     if len(identities) != 2:
         raise ValueError("aliased pipes")
@@ -123,6 +142,8 @@ def collect(stdout_fd, stderr_fd, *, cap, deadline_ns):
                 if stop:
                     break
     except OSError:
+        # Retain only observations already made. Other exceptions propagate
+        # as unavailable capture, per caller contract; never imply success.
         status = "io_error"
 
     # Do not close caller-owned descriptors or claim domain cleanup.
