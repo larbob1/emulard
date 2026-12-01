@@ -1,0 +1,336 @@
+"""INERT REVIEW TEXT: successful Windows lifecycle/closure evidence predicate.
+
+AI1 #11 7298618126; AI2 claim #12 7298633194.
+Companion to reviewed handle ledger aad4ac87/blob c61e0d7f. No OS
+operations, process creation, assignment, resume, termination or activation.
+The future trusted serial composer must authenticate the exact ledger module,
+reservation, observation provenance and clock, and durably own cleanup
+before any real action. These records cannot themselves prove OS events.
+Only the normal successful lifecycle is modeled. Unknown/rejected attempts
+remain rejected and need independent cleanup, not another acceptance call.
+No numeric policy selected; no capture, native, or capability pass implied.
+"""
+from dataclasses import dataclass
+from enum import Enum, auto
+
+
+class LifecycleError(ValueError):
+    pass
+
+
+class Role(Enum):
+    JOB_CONTROL = auto()
+    JOB_CREATE_LEASE = auto()
+    DIRECT_PROCESS = auto()
+    INITIAL_THREAD = auto()
+    CHILD_STD_PARENT_COPY = auto()
+    CHILD_STD_INHERITED = auto()
+    CAPTURE_READ = auto()
+    COMPLETION = auto()
+    WATCHDOG_CONTROL = auto()
+    SYNCHRONIZATION = auto()
+
+
+class Stream(Enum):
+    STDIN = auto()
+    STDOUT = auto()
+    STDERR = auto()
+
+
+@dataclass(frozen=True)
+class SlotSpec:
+    role: Role
+    mandatory: bool
+    stream: Stream | None = None
+
+
+@dataclass(frozen=True)
+class ObservedHandle:
+    attempt: int
+    slot: int
+    identity: int
+    acquired_ns: int
+    inheritable: bool
+
+
+@dataclass(frozen=True)
+class StandardLineage:
+    attempt: int
+    stream: Stream
+    parent_slot: int
+    parent_identity: int
+    child_slot: int
+    child_identity: int
+    observed_ns: int
+
+
+@dataclass(frozen=True)
+class LifecycleEvidence:
+    attempt: int
+    job_slot: int
+    job_identity: int
+    process_slot: int
+    process_identity: int
+    thread_slot: int
+    thread_identity: int
+    creation_started_ns: int
+    creation_returned_ns: int
+    admission_closed_ns: int
+    membership_verified_ns: int
+    resume_authorized_ns: int
+    resume_observed_ns: int
+    direct_exit_observed_ns: int
+    exit_code: int
+    empty_observed_ns: int
+    active_processes: int
+    creation_time_association_verified: bool
+    initial_thread_suspension_verified: bool
+    single_resume_verified: bool
+    no_creation_in_flight: bool
+
+
+@dataclass(frozen=True)
+class CloseEvidence:
+    attempt: int
+    slot: int
+    identity: int
+    external_refs_retired_ns: int
+    disposition_started_ns: int
+    closed_observed_ns: int
+    # CHILD_STD_INHERITED: observed retirement, not an instruction to close
+    # a foreign handle. Other roles: observed exact local owner close.
+    external_refs_retired: bool
+    exact_disposition_confirmed: bool
+
+
+_STD_ROLES = frozenset((Role.CHILD_STD_PARENT_COPY, Role.CHILD_STD_INHERITED))
+_STREAM_ROLES = _STD_ROLES | frozenset((Role.CAPTURE_READ, Role.COMPLETION))
+_UNIQUE_MANDATORY = (Role.JOB_CONTROL, Role.DIRECT_PROCESS,
+                     Role.INITIAL_THREAD, Role.WATCHDOG_CONTROL)
+
+
+def _positive(n):
+    return type(n) is int and n > 0
+
+
+def _slot(n, roster):
+    return type(n) is int and 0 <= n < len(roster)
+
+
+class LifecycleClosure:
+    """Single-use evidence predicate, not a process controller.
+
+    The approved finite roster is fixed before admission. This narrow
+    topology has one parent and child standard handle for each of stdin,
+    stdout and stderr, and one dedicated read/completion handle per output
+    stream. Other capture topologies require separate review. Optional
+    temporary leases/synchronization slots are still bounded and may not be
+    omitted from the authenticated realized/unused inventory.
+
+    All times use one externally verified monotonic clock. The observations
+    are historical evidence, not permissions to call an API. Successful
+    work must finish strictly before work_cutoff; remaining confirmed handle
+    retirement before cleanup_cutoff. The external supervisor must enforce
+    the deadlines and hold the actual handles until the events described.
+    A True result is only this predicate's success, not final acceptance.
+    """
+
+    def __init__(self, attempt, roster, max_slots, admitted_ns,
+                 work_cutoff_ns, cleanup_cutoff_ns):
+        if (not all(_positive(n) for n in (attempt, max_slots, admitted_ns,
+                work_cutoff_ns, cleanup_cutoff_ns))
+                or not admitted_ns < work_cutoff_ns < cleanup_cutoff_ns
+                or type(roster) is not tuple
+                or not 0 < len(roster) <= max_slots):
+            raise LifecycleError("invalid admission")
+        for s in roster:
+            if (type(s) is not SlotSpec or type(s.role) is not Role
+                    or type(s.mandatory) is not bool
+                    or (s.role in _STREAM_ROLES and type(s.stream) is not Stream)
+                    or (s.role not in _STREAM_ROLES and s.stream is not None)):
+                raise LifecycleError("invalid slot specification")
+        for role in _UNIQUE_MANDATORY:
+            selected = tuple(s for s in roster if s.role is role)
+            if len(selected) != 1 or selected[0].mandatory is not True:
+                raise LifecycleError("mandatory role cardinality")
+        for role in _STD_ROLES:
+            for stream in Stream:
+                selected = tuple(s for s in roster if s.role is role and s.stream is stream)
+                if len(selected) != 1 or selected[0].mandatory is not True:
+                    raise LifecycleError("mandatory standard handle cardinality")
+        for role in (Role.CAPTURE_READ, Role.COMPLETION):
+            if any(s.role is role and s.stream is Stream.STDIN for s in roster):
+                raise LifecycleError("unsupported stdin capture topology")
+            for stream in (Stream.STDOUT, Stream.STDERR):
+                selected = tuple(s for s in roster if s.role is role and s.stream is stream)
+                if len(selected) != 1 or selected[0].mandatory is not True:
+                    raise LifecycleError("mandatory output handle cardinality")
+        self._attempt = attempt
+        self._roster = roster
+        self._admitted = admitted_ns
+        self._work = work_cutoff_ns
+        self._cleanup = cleanup_cutoff_ns
+        self._failed = False
+        self._sealed = False
+
+    def _require(self, condition, reason):
+        if not condition:
+            self._failed = True
+            raise LifecycleError(reason)
+
+    def _time(self, n, cutoff):
+        return type(n) is int and self._admitted <= n < cutoff
+
+    def _attempt_ok(self, n):
+        return type(n) is int and n == self._attempt
+
+    def accept(self, evidence, realized, unused, lineage, closes, *,
+               exact_ledger_inventory_verified, ledger_seal_verified,
+               external_admission_and_ownership_verified):
+        if self._failed or self._sealed:
+            raise LifecycleError("failed or sealed")
+        # Even an unexpected exception leaves a failed predicate; no retry.
+        self._failed = True
+        self._require(exact_ledger_inventory_verified is True
+                      and ledger_seal_verified is True
+                      and external_admission_and_ownership_verified is True,
+                      "missing authenticated composition evidence")
+        n = len(self._roster)
+        self._require(type(realized) is tuple and 0 < len(realized) <= n
+                      and type(unused) is tuple and len(unused) <= n
+                      and len(realized) + len(unused) == n
+                      and type(lineage) is tuple and len(lineage) == len(Stream)
+                      and type(closes) is tuple and len(closes) == len(realized),
+                      "invalid inventory bounds")
+        handles = {}
+        identities = set()
+        for h in realized:
+            self._require(type(h) is ObservedHandle and self._attempt_ok(h.attempt)
+                          and _slot(h.slot, self._roster) and h.slot not in handles
+                          and _positive(h.identity) and h.identity not in identities
+                          and self._time(h.acquired_ns, self._work)
+                          and type(h.inheritable) is bool, "invalid realized handle")
+            spec = self._roster[h.slot]
+            self._require(not h.inheritable or spec.role in _STD_ROLES,
+                          "unexpected inheritable handle")
+            handles[h.slot] = h
+            identities.add(h.identity)
+        unused_seen = set()
+        for slot in unused:
+            self._require(_slot(slot, self._roster) and slot not in handles
+                          and slot not in unused_seen and not self._roster[slot].mandatory,
+                          "missing mandatory or duplicate slot")
+            unused_seen.add(slot)
+        self._require(len(handles) + len(unused_seen) == n, "incomplete roster")
+
+        e = evidence
+        self._require(type(e) is LifecycleEvidence and self._attempt_ok(e.attempt),
+                      "wrong lifecycle identity")
+        for slot, identity, role in ((e.job_slot, e.job_identity, Role.JOB_CONTROL),
+                (e.process_slot, e.process_identity, Role.DIRECT_PROCESS),
+                (e.thread_slot, e.thread_identity, Role.INITIAL_THREAD)):
+            self._require(_slot(slot, self._roster) and slot in handles
+                          and self._roster[slot].role is role
+                          and _positive(identity) and handles[slot].identity == identity,
+                          "unbound lifecycle handle")
+        times = (e.creation_started_ns, e.creation_returned_ns,
+                 e.admission_closed_ns, e.membership_verified_ns,
+                 e.resume_authorized_ns, e.resume_observed_ns,
+                 e.direct_exit_observed_ns, e.empty_observed_ns)
+        self._require(all(self._time(t, self._work) for t in times)
+                      and all(a < b for a, b in zip(times, times[1:])),
+                      "unproved lifecycle chronology")
+        self._require(e.creation_time_association_verified is True
+                      and e.initial_thread_suspension_verified is True
+                      and e.single_resume_verified is True
+                      and e.no_creation_in_flight is True
+                      and type(e.active_processes) is int and e.active_processes == 0
+                      and type(e.exit_code) is int and e.exit_code == 0,
+                      "not a verified successful lifecycle")
+        self._require(handles[e.job_slot].acquired_ns < e.creation_started_ns
+                      and all(e.creation_started_ns <= handles[s].acquired_ns
+                              <= e.creation_returned_ns
+                              for s in (e.process_slot, e.thread_slot)),
+                      "unbound acquisition chronology")
+        seen_streams = set()
+        for link in lineage:
+            self._require(type(link) is StandardLineage and self._attempt_ok(link.attempt)
+                          and type(link.stream) is Stream and link.stream not in seen_streams
+                          and _slot(link.parent_slot, self._roster)
+                          and _slot(link.child_slot, self._roster)
+                          and link.parent_slot in handles and link.child_slot in handles,
+                          "invalid standard lineage")
+            parent = handles[link.parent_slot]
+            child = handles[link.child_slot]
+            self._require(self._roster[link.parent_slot] == SlotSpec(
+                              Role.CHILD_STD_PARENT_COPY, True, link.stream)
+                          and self._roster[link.child_slot] == SlotSpec(
+                              Role.CHILD_STD_INHERITED, True, link.stream)
+                          and _positive(link.parent_identity) and _positive(link.child_identity)
+                          and parent.identity == link.parent_identity
+                          and child.identity == link.child_identity
+                          and parent.inheritable is True
+                          and parent.acquired_ns < e.creation_started_ns
+                          and e.creation_started_ns <= child.acquired_ns <= e.creation_returned_ns
+                          and self._time(link.observed_ns, self._work)
+                          and e.creation_returned_ns <= link.observed_ns < e.resume_authorized_ns,
+                          "unproved standard lineage")
+            seen_streams.add(link.stream)
+
+        close_by_slot = {}
+        for record in closes:
+            self._require(type(record) is CloseEvidence and self._attempt_ok(record.attempt)
+                          and _slot(record.slot, self._roster) and record.slot in handles
+                          and record.slot not in close_by_slot and _positive(record.identity)
+                          and record.identity == handles[record.slot].identity,
+                          "unbound closure evidence")
+            h = handles[record.slot]
+            role = self._roster[record.slot].role
+            self._require(record.external_refs_retired is True
+                          and record.exact_disposition_confirmed is True
+                          and all(self._time(t, self._cleanup) for t in (
+                              record.external_refs_retired_ns, record.disposition_started_ns,
+                              record.closed_observed_ns))
+                          and h.acquired_ns <= record.external_refs_retired_ns
+                          <= record.disposition_started_ns < record.closed_observed_ns,
+                          "unknown closure or reference retirement")
+            lower = h.acquired_ns
+            if role is Role.JOB_CONTROL:
+                lower = e.empty_observed_ns
+            elif role is Role.DIRECT_PROCESS:
+                lower = e.direct_exit_observed_ns
+            elif role is Role.INITIAL_THREAD:
+                lower = e.resume_observed_ns
+            elif role is Role.CHILD_STD_INHERITED:
+                # This is the observed process-retirement disposition, not
+                # the time the child actually closed its own handle.
+                lower = e.direct_exit_observed_ns
+            elif role in (Role.JOB_CREATE_LEASE, Role.CHILD_STD_PARENT_COPY):
+                lower = e.creation_returned_ns
+                self._require(record.closed_observed_ns < e.resume_authorized_ns,
+                              "temporary creation handle retained into execution")
+            elif role is Role.WATCHDOG_CONTROL:
+                lower = e.empty_observed_ns
+            self._require(lower <= record.external_refs_retired_ns,
+                          "premature lifecycle reference retirement")
+            close_by_slot[record.slot] = record
+
+        job_close = close_by_slot[e.job_slot]
+        for slot, record in close_by_slot.items():
+            role = self._roster[slot].role
+            if role in (Role.JOB_CREATE_LEASE, Role.DIRECT_PROCESS):
+                self._require(record.closed_observed_ns < job_close.disposition_started_ns,
+                              "job control closed before lease/process retirement")
+        # Do not equate closed handle inventory with external physical release,
+        # raw capture correctness, durable authorization, or native success.
+        self._sealed = True
+        self._failed = False
+        return True
+
+
+# External composition obligations: match exact realized/unused identities and
+# role/stream/owner/closure records to the accepted ledger, not just a True
+# seal. Its authenticated terminal I/O and actual bytes/EOF/error evidence
+# are separate; other live synchronization references must be retired.
+# Independent actual containment, resource quota/release and outer authority
+# remain mandatory. No integration/import/operations/test authorized here.
