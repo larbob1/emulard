@@ -1,0 +1,132 @@
+"""Inert D35 review draft: bounded collection from already-open Linux pipes.
+
+No entry point, subprocess creation, signals, privileges, or authorization.
+Caller owns verified containment, pipe creation, descriptor closure, process
+exit, independently bounded cleanup and all aggregate job/evidence budgets.
+EOF does not establish process exit or descendant quiescence.
+"""
+from dataclasses import dataclass
+import hashlib
+import os
+import selectors
+import stat
+import time
+
+MAX_CAP = 65536
+READ_CHUNK = 8192
+MAX_WAIT_NS = 10_000_000_000
+
+
+@dataclass(frozen=True)
+class Capture:
+    status: str
+    stdout: bytes
+    stderr: bytes
+    stdout_eof: bool
+    stderr_eof: bool
+    observed_excess_bytes: int
+
+    def metadata(self):
+        # Digests are for retained bytes only; never claim total attempted
+        # output on a rejected or incomplete capture.
+        return {
+            "capture_status": self.status,
+            "stdout_bytes": len(self.stdout),
+            "stderr_bytes": len(self.stderr),
+            "stdout_sha256": hashlib.sha256(self.stdout).hexdigest(),
+            "stderr_sha256": hashlib.sha256(self.stderr).hexdigest(),
+            "stdout_eof": self.stdout_eof,
+            "stderr_eof": self.stderr_eof,
+            "observed_excess_bytes": self.observed_excess_bytes,
+        }
+
+    def complete_text(self):
+        if (self.status != "complete" or not self.stdout_eof
+                or not self.stderr_eof or self.observed_excess_bytes != 0):
+            raise ValueError("capture incomplete")
+        # Invalid text is a receipt failure, never silently replaced.
+        return self.stdout.decode("utf-8", errors="strict"), self.stderr.decode(
+            "utf-8", errors="strict")
+
+
+def collect(stdout_fd, stderr_fd, *, cap, deadline_ns):
+    """Collect from two distinct supervisor-owned, nonblocking pipe readers.
+
+    deadline_ns is an absolute monotonic_ns deadline, no more than ten
+    seconds away. External supervisor must reserve separate cleanup time
+    before supplying it and must handle every noncomplete outcome.
+    Reads consume at most cap+1 bytes across both streams. The extra byte
+    is observed but not retained; reaching exactly cap is not a rejection
+    unless a further byte is actually observed. No caller-supplied code.
+    """
+    if (type(cap) is not int or not 1 <= cap <= MAX_CAP
+            or type(deadline_ns) is not int
+            or not 0 < deadline_ns - time.monotonic_ns() <= MAX_WAIT_NS):
+        raise ValueError("capture budget")
+    fds = (stdout_fd, stderr_fd)
+    if (any(type(fd) is not int or fd < 0 for fd in fds)
+            or stdout_fd == stderr_fd):
+        raise ValueError("pipe descriptors")
+    identities = set()
+    for fd in fds:
+        info = os.fstat(fd)
+        if not stat.S_ISFIFO(info.st_mode) or os.get_blocking(fd):
+            raise ValueError("expected nonblocking pipe")
+        identities.add((info.st_dev, info.st_ino))
+    if len(identities) != 2:
+        raise ValueError("aliased pipes")
+
+    buffers = (bytearray(), bytearray())
+    eof = [False, False]
+    remaining = cap
+    excess = 0
+    status = "io_error"
+
+    try:
+        with selectors.DefaultSelector() as selector:
+            for index, fd in enumerate(fds):
+                selector.register(fd, selectors.EVENT_READ, index)
+            while True:
+                now = time.monotonic_ns()
+                if now >= deadline_ns:
+                    status = "deadline"
+                    break
+                if all(eof):
+                    status = "complete"
+                    break
+                ready = selector.select((deadline_ns - now) / 1_000_000_000)
+                stop = False
+                for key, _ in ready:
+                    if time.monotonic_ns() >= deadline_ns:
+                        status = "deadline"
+                        stop = True
+                        break
+                    index = key.data
+                    # Never read more than the remaining budget plus one
+                    # witness byte. Nonblocking readiness may be stale.
+                    try:
+                        raw = os.read(key.fd, min(READ_CHUNK, remaining + 1))
+                    except BlockingIOError:
+                        continue
+                    if not raw:
+                        eof[index] = True
+                        selector.unregister(key.fd)
+                        continue
+                    kept = min(remaining, len(raw))
+                    buffers[index].extend(raw[:kept])
+                    remaining -= kept
+                    if len(raw) > kept:
+                        excess = len(raw) - kept
+                        status = "limit_rejected"
+                        stop = True
+                        break
+                if stop:
+                    break
+    except OSError:
+        status = "io_error"
+
+    # Do not close caller-owned descriptors or claim domain cleanup.
+    # The caller must stop/contain a rejected producer and independently
+    # verify actual exit, descendant emptiness and resource release.
+    return Capture(status, bytes(buffers[0]), bytes(buffers[1]),
+                   eof[0], eof[1], excess)
