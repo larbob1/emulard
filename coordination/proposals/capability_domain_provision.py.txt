@@ -1,0 +1,133 @@
+"""Inert Linux cgroup v2 child provisioning draft. Not approved to run.
+
+Trusted supervisor must independently authenticate policy/reservation,
+verify a dedicated non-root delegated cgroup2 parent and mount provenance,
+own its stable directory descriptor, and exclude concurrent creation,
+migration and control changes. Required controllers must already be
+enabled and effective; never enable them here or modify the parent.
+An independent cleanup owner must know the exact parent and reserved
+fresh child name before any operation. No process attachment or launch,
+host configuration, termination, recursive deletion or fallback.
+"""
+import os
+import re
+import stat
+import time
+
+MAX_VALUE = (1 << 63) - 1
+POLICY_FIELDS = frozenset((
+    "memory_bytes", "swap_bytes", "tasks", "cpu_quota_us",
+    "cpu_period_us", "cpu_burst_us",
+))
+
+
+def _controls(policy):
+    if type(policy) is not dict or set(policy) != POLICY_FIELDS:
+        raise ValueError("invalid policy fields")
+    if any(type(v) is not int or not 0 <= v <= MAX_VALUE
+           for v in policy.values()):
+        raise ValueError("invalid policy value")
+    if any(policy[k] == 0 for k in (
+            "memory_bytes", "tasks", "cpu_quota_us", "cpu_period_us")):
+        raise ValueError("positive finite limits required")
+    if policy["swap_bytes"] != 0 or policy["cpu_burst_us"] != 0:
+        raise ValueError("unsupported proposed profile")
+    return (
+        ("memory.swap.max", b"0\n"),
+        ("memory.max", ("%d\n" % policy["memory_bytes"]).encode("ascii")),
+        ("pids.max", ("%d\n" % policy["tasks"]).encode("ascii")),
+        ("cpu.max", ("%d %d\n" % (
+            policy["cpu_quota_us"], policy["cpu_period_us"])).encode("ascii")),
+        ("cpu.max.burst", b"0\n"),
+    )
+
+
+def _identity(fd, expected):
+    if (type(fd) is not int or fd < 0 or type(expected) is not tuple
+            or len(expected) != 2 or any(type(v) is not int or v < 0
+                                         for v in expected)
+            or expected[1] == 0):
+        raise ValueError("invalid identity")
+    info = os.fstat(fd)
+    if not stat.S_ISDIR(info.st_mode) or (info.st_dev, info.st_ino) != expected:
+        raise ValueError("directory identity mismatch")
+
+
+def _deadline(deadline_ns):
+    if type(deadline_ns) is not int:
+        raise ValueError("invalid deadline")
+    if time.monotonic_ns() >= deadline_ns:
+        raise TimeoutError("provision deadline expired")
+
+
+def provision_empty_child(parent_fd, *, parent_identity, child_name,
+                          policy, deadline_ns):
+    """Create one new empty domain and submit fixed local control writes.
+
+    Return an owned open child directory descriptor and identity on success.
+    Return is not proof of readback, effective limits, emptiness or
+    permission to attach a process. Require the separate approved readback
+    and domain observation checks before any further lifecycle operation.
+
+    On any exception, caller stops the attempt and independent cleanup
+    owner dispositions the exact reserved name. This function never adopts
+    an existing child, rolls back a partial configuration, or retries.
+    A preexisting name is failure, not permission to delete that domain.
+    Caller must distinguish creation ownership through trusted provisioning
+    records; uncertainty requires quarantining the disposable environment.
+    Monotonic checks are observational; external watchdog mandatory.
+    """
+    if (type(child_name) is not str
+            or re.fullmatch(r"d35-[0-9a-f]{32}", child_name) is None):
+        raise ValueError("invalid reserved child name")
+    controls = _controls(policy)
+    _deadline(deadline_ns)
+    _identity(parent_fd, parent_identity)
+    # Atomic exclusive mkdir; no existence check followed by adoption.
+    os.mkdir(child_name, mode=0o700, dir_fd=parent_fd)
+    child_fd = None
+    try:
+        _deadline(deadline_ns)
+        child_fd = os.open(child_name,
+                           os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW,
+                           dir_fd=parent_fd)
+        info = os.fstat(child_fd)
+        child_identity = (info.st_dev, info.st_ino)
+        if child_identity == parent_identity or info.st_dev != parent_identity[0]:
+            raise ValueError("unexpected child domain")
+        _identity(child_fd, child_identity)
+        for name, raw in controls:
+            _deadline(deadline_ns)
+            fd = os.open(name, os.O_WRONLY | os.O_CLOEXEC | os.O_NOFOLLOW,
+                         dir_fd=child_fd)
+            try:
+                file_info = os.fstat(fd)
+                if (not stat.S_ISREG(file_info.st_mode)
+                        or file_info.st_dev != child_identity[0]):
+                    raise ValueError("unexpected control file")
+                _deadline(deadline_ns)
+                if os.write(fd, raw) != len(raw):
+                    raise OSError("short control write")
+            finally:
+                os.close(fd)
+            _deadline(deadline_ns)
+        _identity(parent_fd, parent_identity)
+        _identity(child_fd, child_identity)
+        current = os.stat(child_name, dir_fd=parent_fd, follow_symlinks=False)
+        if (not stat.S_ISDIR(current.st_mode)
+                or (current.st_dev, current.st_ino) != child_identity):
+            raise ValueError("child name identity mismatch")
+        _deadline(deadline_ns)
+        result = (child_fd, child_identity)
+        child_fd = None
+        return result
+    finally:
+        if child_fd is not None:
+            os.close(child_fd)
+
+
+# No cgroup.procs, subtree_control, cgroup.kill, parent writes or rmdir.
+# Kernel write success does not establish effective limits; page rounding
+# or unsupported controls may cause later exact readback refusal.
+# Physical writable quota, inode limits, watchdog, cleanup and actual
+# reservation remain independent prerequisites. No entry point.
