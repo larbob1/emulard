@@ -1,0 +1,128 @@
+"""Inert D35 lifecycle sequencer; no execution or authorization.
+
+The independently trusted supervisor owns the consumed reservation,
+monotonic clock, hard watchdog, actual domain provisioning, process
+control and authoritative cleanup evidence. This object is not persistent,
+thread-safe, an enforcement mechanism, or proof of single-use approval.
+One exclusively owned instance per already-authorized attempt; never
+reconstruct/retry it to resume a failed or interrupted attempt.
+"""
+from dataclasses import dataclass
+import time
+
+PROBES = ("normal", "memory", "tasks", "cpu", "disk", "output", "wall")
+MAX_NS = (1 << 63) - 1
+
+
+def positive_ns(value):
+    return type(value) is int and 0 < value <= MAX_NS
+
+
+@dataclass(frozen=True)
+class Slot:
+    probe: str
+    ordinal: int
+    started_ns: int
+    work_deadline_ns: int
+    cleanup_deadline_ns: int
+
+
+class Lifecycle:
+    """Serial admission and disposition; externally enforced deadlines.
+
+    Each slot's work budget includes provisioning, observation and worker
+    activity. Its cleanup reserve is not available for work. The final
+    reserve covers whole-job resource release and receipt disposition.
+    Invalid transitions latch failure. A latched failure never authorizes
+    another slot, but the supervisor remains responsible for cleanup.
+    """
+
+    def __init__(self, *, job_deadline_ns, work_ns, cleanup_ns, final_ns):
+        now = time.monotonic_ns()
+        if not all(positive_ns(v) for v in
+                   (job_deadline_ns, work_ns, cleanup_ns, final_ns)):
+            raise ValueError("invalid lifecycle budget")
+        if job_deadline_ns <= now:
+            raise ValueError("expired job deadline")
+        if len(PROBES) * (work_ns + cleanup_ns) + final_ns > job_deadline_ns - now:
+            raise ValueError("insufficient whole-job budget")
+        self._job_deadline = job_deadline_ns
+        self._work = work_ns
+        self._cleanup = cleanup_ns
+        self._final = final_ns
+        self._next = 0
+        self._active = None
+        self._domains = set()
+        self._failed = False
+        self._finished = False
+
+    @property
+    def failed(self):
+        return self._failed
+
+    def _reject(self, reason):
+        self._failed = True
+        raise ValueError(reason)
+
+    def admit(self):
+        """Reserve a slot before any provisioning; not permission to launch."""
+        if self._failed or self._finished or self._active is not None:
+            self._reject("invalid admission state")
+        if self._next >= len(PROBES):
+            self._reject("probe roster exhausted")
+        now = time.monotonic_ns()
+        # Protect all remaining slots and finalization, not just this slot.
+        required = (len(PROBES) - self._next) * (
+            self._work + self._cleanup) + self._final
+        if self._job_deadline - now < required:
+            self._reject("insufficient remaining budget")
+        slot = Slot(PROBES[self._next], self._next, now,
+                    now + self._work, now + self._work + self._cleanup)
+        self._active = slot
+        return slot
+
+    def abort(self):
+        """Latch failure; does not terminate or clean up anything."""
+        self._failed = True
+
+    def close_slot(self, slot, *, domain_identity, probe_accepted,
+                   cleanup_verified, work_finished_ns, cleanup_finished_ns):
+        """Record externally verified observations, never produce them.
+
+        Domain identity is a trusted unique lifecycle token, not an
+        inode alone. Both timestamps must originate in the supervisor's
+        same monotonic clock. Booleans are necessary external verdicts,
+        not evidence of authentication, effective limits or cleanup.
+        """
+        if self._failed or self._finished or self._active is None or slot is not self._active:
+            self._reject("invalid close state")
+        if (type(domain_identity) is not str or not 1 <= len(domain_identity) <= 128
+                or not domain_identity.isascii() or not domain_identity.isprintable()
+                or domain_identity != domain_identity.strip()
+                or domain_identity in self._domains):
+            self._reject("invalid or reused domain")
+        now = time.monotonic_ns()
+        if (not positive_ns(work_finished_ns) or not positive_ns(cleanup_finished_ns)
+                or not slot.started_ns <= work_finished_ns <= slot.work_deadline_ns
+                or not work_finished_ns <= cleanup_finished_ns <= slot.cleanup_deadline_ns
+                or cleanup_finished_ns > now or now > slot.cleanup_deadline_ns
+                or probe_accepted is not True or cleanup_verified is not True):
+            self._reject("failed, late or incomplete slot")
+        self._domains.add(domain_identity)
+        self._next += 1
+        self._active = None
+
+    def finish(self, *, final_cleanup_verified, receipts_verified):
+        """Close one successful sequence; not a capability pass or grant."""
+        if (self._failed or self._finished or self._active is not None
+                or self._next != len(PROBES)
+                or final_cleanup_verified is not True or receipts_verified is not True
+                or time.monotonic_ns() >= self._job_deadline):
+            self._reject("failed or incomplete finalization")
+        self._finished = True
+
+
+# An exception, interruption or lost state must consume the external
+# reservation and stop further worker activity. An independent watchdog
+# must clean up even if this object cannot run. A successful sequence is
+# not an independently validated capability receipt or source/native grant.
