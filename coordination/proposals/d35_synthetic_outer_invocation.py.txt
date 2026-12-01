@@ -113,9 +113,27 @@ def _clean_disposition(receipt,base,clock,external_start_ns):
     return False
 
 
-def _check_receipt(receipt,base,clock,external_start_ns):
+def _check_chronology(receipt,call_start_ns,call_return_ns,external_start_ns):
+    # Both samples and launcher observations use the same trusted parent.
+    # A contradictory negative receipt is also UNKNOWN, never a test failure.
     if type(receipt) is not dict:
         raise ValueError("missing launcher receipt")
+    finished = receipt.get("finished_ns")
+    elapsed = receipt.get("elapsed_ns")
+    if (any(type(v) is not int for v in
+            (call_start_ns,call_return_ns,external_start_ns,finished,elapsed))
+            or not 0 < elapsed
+            or not external_start_ns <= call_start_ns < external_start_ns+TOTAL_NS-RESERVE_NS
+            or not call_start_ns <= finished-elapsed <= finished <= call_return_ns
+            or not call_return_ns < external_start_ns+TOTAL_NS
+            or not _strict_equal(receipt.get("external_start_ns"),external_start_ns)
+            or not _strict_equal(receipt.get("work_end_ns"),external_start_ns+TOTAL_NS-RESERVE_NS)
+            or not _strict_equal(receipt.get("total_end_ns"),external_start_ns+TOTAL_NS)):
+        raise ValueError("inconsistent same-parent receipt chronology")
+
+
+def _check_receipt(receipt,base,clock,external_start_ns,call_start_ns,call_return_ns):
+    _check_chronology(receipt,call_start_ns,call_return_ns,external_start_ns)
     raw = receipt.get("raw")
     if (type(raw) is not dict or set(raw) != {"stdout","stderr"}
             or any(type(v) is not bytes for v in raw.values())
@@ -204,6 +222,8 @@ def invoke_once(store_bytes, harness_bytes, launcher_bytes, *,
     after = None
     receipt = None
     invocation = "not_attempted"
+    call_start_ns = None
+    call_return_ns = None
     failure = None
     inventory_failure = None
     verified = False
@@ -250,19 +270,24 @@ def invoke_once(store_bytes, harness_bytes, launcher_bytes, *,
              module.__dict__)
         if time.monotonic_ns() >= work_end or not _strict_equal(_clock(),clock):
             raise TimeoutError("outer import deadline or clock witness")
+        call_start_ns = time.monotonic_ns()
+        if not external_start_ns <= call_start_ns < work_end:
+            raise TimeoutError("launcher call-start outside work window")
         invocation = "uncertain"
         receipt = module.run_once(store_bytes,harness_bytes,
                                   private_base=base,
                                   interpreter_sha256=interpreter_sha256,
                                   external_start_ns=external_start_ns,
                                   expected_parent_clock=clock)
+        call_return_ns = time.monotonic_ns()
         invocation = "returned"
         # The parent launcher shares the original cutoff and reserve.
         # Child-local cooperative checks cannot extend it; blocked calls
         # are not independently interrupted by these observed deadlines.
-        if time.monotonic_ns() >= end:
+        if call_return_ns >= end:
             raise TimeoutError("late outer receipt")
-        verified = _check_receipt(receipt,base,clock,external_start_ns)
+        verified = _check_receipt(receipt,base,clock,external_start_ns,
+                                  call_start_ns,call_return_ns)
         if not _strict_equal(receipt.get("interpreter_sha256"),interpreter_sha256):
             raise ValueError("interpreter receipt mismatch")
         clean = _clean_disposition(receipt,base,clock,external_start_ns)
@@ -299,6 +324,7 @@ def invoke_once(store_bytes, harness_bytes, launcher_bytes, *,
             outcome = "ACCEPTED" if verified else "OBSERVED_REJECTION"
     return {"accepted":outcome == "ACCEPTED","outcome":outcome,
             "invocation":invocation,"binding":binding,
+            "call_start_ns":call_start_ns,"call_return_ns":call_return_ns,
             "failure":failure,"inventory_failure":inventory_failure,
             "before":before,"after":after,"parent_clock_final":final_clock,
             "observed_finished_ns":finished,
