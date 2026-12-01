@@ -1,0 +1,119 @@
+"""Inert D35 dedicated empty-child retirement draft; not approved to run.
+
+The future reviewed integration must resolve the exact domain-observation
+module to blob 85f3bf9053edae0a0e89be3d3800cba185dd900e, not a substitute.
+This draft is stored as text and has no executable entry point.
+
+Trusted external owner must establish actual cgroup2 mount provenance,
+durable creation ownership of this exact non-root child, stable exclusive
+parent/child descriptors, and absence of concurrent rename, migration,
+repopulation or competing removals. Independent direct-child exit/reap,
+termination if needed, physical resource cleanup and hard watchdog remain
+outside this component. Never use for an ambiguous creation or an existing
+unowned domain. No process attachment, termination, parent removal,
+recursive deletion, fallback or retry.
+"""
+from dataclasses import dataclass
+import os
+import re
+import stat
+import time
+
+from capability_domain_observation import observe
+
+
+@dataclass(frozen=True)
+class Retirement:
+    parent_identity: tuple
+    child_identity: tuple
+    child_name: str
+    observation: object
+    removal_started_ns: int
+    removal_finished_ns: int
+    name_absent_observed_ns: int
+
+
+def _directory(fd, expected):
+    if (type(fd) is not int or fd < 0 or type(expected) is not tuple
+            or len(expected) != 2 or any(type(x) is not int or x < 0
+                                         for x in expected)
+            or expected[1] == 0):
+        raise ValueError("invalid directory identity")
+    actual = os.fstat(fd)
+    if (not stat.S_ISDIR(actual.st_mode)
+            or (actual.st_dev, actual.st_ino) != expected):
+        raise ValueError("directory identity mismatch")
+
+
+def _name(parent_fd, child_name, expected):
+    actual = os.stat(child_name, dir_fd=parent_fd, follow_symlinks=False)
+    if (not stat.S_ISDIR(actual.st_mode)
+            or (actual.st_dev, actual.st_ino) != expected):
+        raise ValueError("reserved child name identity mismatch")
+
+
+def _deadline(deadline_ns):
+    if type(deadline_ns) is not int:
+        raise ValueError("invalid deadline")
+    now = time.monotonic_ns()
+    if now >= deadline_ns:
+        raise TimeoutError("retirement deadline expired")
+    return now
+
+
+def retire_empty_child(parent_fd, child_fd, *, parent_identity,
+                       child_identity, child_name, deadline_ns):
+    """One nonrecursive removal of a verified owned empty child.
+
+    Caller must already have verified direct process exit and reaping and
+    exclusive admission shutdown. Caller retains both directory descriptors
+    and is responsible for closing them and verifying all resource release.
+    On any exception, stop progression. A missing name before removal or
+    an ambiguous/late removal is unavailable evidence, never success.
+    Do not retry or infer removal ownership from absence alone.
+    """
+    if (type(child_name) is not str
+            or re.fullmatch(r"d35-[0-9a-f]{32}", child_name) is None):
+        raise ValueError("invalid reserved child name")
+    _deadline(deadline_ns)
+    _directory(parent_fd, parent_identity)
+    _directory(child_fd, child_identity)
+    if child_identity == parent_identity or child_identity[0] != parent_identity[0]:
+        raise ValueError("not a distinct same-device child")
+    _name(parent_fd, child_name, child_identity)
+    observation = observe(child_fd, expected_identity=child_identity,
+                          deadline_ns=deadline_ns)
+    if (observation.device, observation.inode) != child_identity:
+        raise ValueError("observation identity mismatch")
+    if observation.populated is not False:
+        raise ValueError("domain still populated")
+    _directory(parent_fd, parent_identity)
+    _directory(child_fd, child_identity)
+    _name(parent_fd, child_name, child_identity)
+    started = _deadline(deadline_ns)
+    if not 0 < observation.started_ns <= observation.finished_ns <= started:
+        raise ValueError("invalid observation chronology")
+
+    # Kernel rmdir is nonrecursive; a nonempty/busy domain fails. No
+    # other operation is attempted on error. Stable exclusive ownership
+    # is indispensable because name checks and removal are not atomic.
+    os.rmdir(child_name, dir_fd=parent_fd)
+    finished = _deadline(deadline_ns)
+    _directory(parent_fd, parent_identity)
+    try:
+        os.stat(child_name, dir_fd=parent_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        absent = _deadline(deadline_ns)
+    else:
+        raise ValueError("child name still present after removal")
+
+    return Retirement(parent_identity, child_identity, child_name,
+                      observation, started, finished, absent)
+
+
+# A returned receipt means observed empty, a successful nonrecursive
+# removal and observed name absence before the deadline. It does not
+# establish descriptor closure, memory/disk/inode release, absence of
+# escaped processes, or completion of whole-job cleanup.
+# An independently enforced watchdog is mandatory; clock checks alone
+# do not bound kernel operations. No actual removal has been performed.
