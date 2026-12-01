@@ -68,6 +68,21 @@ class TerminalEvidence:
 
 
 @dataclass(frozen=True)
+class ReleaseEvidence:
+    attempt: int
+    operation_slot: int
+    stream: Stream
+    read_slot: int
+    read_identity: int
+    completion_slot: int
+    completion_identity: int
+    owner_identity: int
+    observed_ns: int
+    exact_references_stopped: bool
+    exact_allocation_released: bool
+
+
+@dataclass(frozen=True)
 class StreamEvidence:
     attempt: int
     stream: Stream
@@ -136,6 +151,8 @@ class CaptureAccounting:
     outstanding reservations alone never justify a sentinel. A nonzero byte
     at sentinel is overflow and irreversibly rejects, not truncated success.
     Two independent streams may hold one operation each simultaneously.
+    Each has an independently prebudgeted sentinel physical reserve;
+    ordinary operation charges cannot borrow from either reserve.
 
     This component's physical limit concerns read/sentinel buffer and
     completion-state charge only. Actual allocator capacity, simultaneous
@@ -147,11 +164,14 @@ class CaptureAccounting:
     """
 
     def __init__(self, attempt, bindings, operations, max_operations,
-                 aggregate_cap, physical_cap, admitted_ns, work_cutoff_ns,
+                 aggregate_cap, physical_cap, sentinel_physical_per_stream,
+                 admitted_ns, work_cutoff_ns,
                  cleanup_cutoff_ns):
         if (not all(_positive(n) for n in (attempt, max_operations,
-                aggregate_cap, physical_cap, admitted_ns, work_cutoff_ns,
+                aggregate_cap, physical_cap, sentinel_physical_per_stream,
+                admitted_ns, work_cutoff_ns,
                 cleanup_cutoff_ns))
+                or physical_cap <= len(Stream) * sentinel_physical_per_stream
                 or not admitted_ns < work_cutoff_ns < cleanup_cutoff_ns
                 or type(bindings) is not tuple or len(bindings) != len(Stream)
                 or type(operations) is not tuple
@@ -185,10 +205,13 @@ class CaptureAccounting:
         self._attempt = attempt
         self._aggregate = aggregate_cap
         self._physical_cap = physical_cap
+        self._sentinel_physical_per_stream = sentinel_physical_per_stream
+        self._ordinary_physical_cap = physical_cap - len(Stream) * sentinel_physical_per_stream
         self._work = work_cutoff_ns
         self._cleanup = cleanup_cutoff_ns
         self._last = admitted_ns
         self._physical = 0
+        self._ordinary_physical = 0
         self._retained = {s: 0 for s in Stream}
         self._reserved = {s: 0 for s in Stream}
         self._pending = {}
@@ -243,12 +266,17 @@ class CaptureAccounting:
         retained_total = sum(self._retained.values())
         reserved_total = sum(self._reserved.values())
         if mode is ReadMode.DATA:
+            self._require(physical_charge <= self._ordinary_physical_cap - self._ordinary_physical,
+                          "ordinary read consumes sentinel reserve")
             self._require(requested_bytes <= b.byte_cap - self._retained[stream]
                           and requested_bytes <= self._aggregate - retained_total - reserved_total,
                           "ordinary byte reservation exceeds cap")
             self._reserved[stream] = requested_bytes
+            self._ordinary_physical += physical_charge
         else:
-            self._require(requested_bytes == 1 and stream not in self._sentinel
+            self._require(requested_bytes == 1
+                          and physical_charge <= self._sentinel_physical_per_stream
+                          and stream not in self._sentinel
                           and (self._retained[stream] == b.byte_cap
                                or retained_total == self._aggregate),
                           "sentinel only at permanently exhausted retained cap")
@@ -292,21 +320,25 @@ class CaptureAccounting:
             self._reserved[record.stream] = 0
         p.terminal_ns = record.observed_ns
 
-    def release(self, attempt, operation_slot, stream, released_ns, *,
-                exact_references_stopped, exact_allocation_released):
-        self._check(attempt, released_ns, self._work)
-        self._require(type(stream) is Stream and _nonnegative(operation_slot),
-                      "invalid release identity")
-        p = self._pending.get(stream)
-        self._require(p is not None and p.slot == operation_slot
-                      and p.terminal_ns is not None and p.terminal_ns <= released_ns
-                      and exact_references_stopped is True
-                      and exact_allocation_released is True
+    def release(self, record):
+        self._require(type(record) is ReleaseEvidence, "invalid release record")
+        self._check(record.attempt, record.observed_ns, self._work)
+        self._bound(record)
+        p = self._pending.get(record.stream)
+        self._require(p is not None and _nonnegative(record.operation_slot)
+                      and p.slot == record.operation_slot
+                      and p.terminal_ns is not None and p.terminal_ns <= record.observed_ns
+                      and record.exact_references_stopped is True
+                      and record.exact_allocation_released is True
                       and 0 < p.physical_charge <= self._physical,
                       "unproved operation retirement")
+        if p.mode is ReadMode.DATA:
+            self._require(p.physical_charge <= self._ordinary_physical,
+                          "inconsistent ordinary physical accounting")
+            self._ordinary_physical -= p.physical_charge
         self._physical -= p.physical_charge
-        self._release[stream] = released_ns
-        del self._pending[stream]
+        self._release[record.stream] = record.observed_ns
+        del self._pending[record.stream]
 
     def observe_stream(self, record):
         """Authenticate raw length/digest and strict UTF8 from external bytes.
@@ -356,7 +388,8 @@ class CaptureAccounting:
         self._check(attempt, observed_ns, self._cleanup)
         self._require(set(self._stream_evidence) == set(Stream)
                       and self._closed == set(Stream) and not self._pending
-                      and self._physical == 0 and sum(self._reserved.values()) == 0
+                      and self._physical == 0 and self._ordinary_physical == 0
+                      and sum(self._reserved.values()) == 0
                       and exact_ledger_operation_inventory_verified is True
                       and exact_lifecycle_closures_verified is True,
                       "unresolved transport or composition")
