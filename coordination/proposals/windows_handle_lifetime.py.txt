@@ -1,0 +1,306 @@
+"""INERT REVIEW TEXT, not a registered or executable Windows supervisor.
+
+AI1 #12 7298462659; AI2 claim #12 7298478662; design rev5 1629eea4.
+Pure accounting only. No operating-system access, handle acquisition, close,
+duplication, inheritance setup, process control or cancellation operations.
+A trusted serial caller authenticates attempt/slot/owner identities and every
+observation BEFORE passing them here. This ledger does not authenticate them.
+It must be paired with independent durable ownership and watchdog/cleanup.
+Failure latches this ledger; external cleanup still owns every live resource.
+No passing receipt may be inferred from a failed or lost in-memory ledger.
+"""
+from dataclasses import dataclass
+from enum import Enum, auto
+
+
+class LedgerError(ValueError):
+    pass
+
+
+class HandleRole(Enum):
+    JOB_CONTROL = auto()
+    JOB_CREATE_LEASE = auto()
+    DIRECT_PROCESS = auto()
+    INITIAL_THREAD = auto()
+    CHILD_STD_PARENT_COPY = auto()
+    CHILD_STD_INHERITED = auto()
+    CAPTURE_READ = auto()
+    COMPLETION = auto()
+    WATCHDOG_CONTROL = auto()
+    SYNCHRONIZATION = auto()
+
+
+class Owner(Enum):
+    WATCHDOG = auto()
+    LAUNCHER = auto()
+    CAPTURE = auto()
+    CHILD = auto()
+
+
+class HandleState(Enum):
+    RESERVED = auto()
+    LIVE = auto()
+    CLOSE_PENDING = auto()
+    CLOSED = auto()
+
+
+class OperationState(Enum):
+    RESERVED = auto()
+    ACTIVE = auto()
+    CANCEL_REQUESTED = auto()
+    TERMINAL = auto()
+    RELEASED = auto()
+
+
+# Frozen roster records. Identity is an attempt-scoped observation token,
+# not a raw Windows HANDLE value; equal numeric HANDLE values across process
+# tables or over time are not object identity. All slots are single-use.
+@dataclass(frozen=True)
+class HandleEntry:
+    role: HandleRole
+    owner: Owner
+    state: HandleState = HandleState.RESERVED
+    identity: int | None = None
+    inheritable: bool | None = None
+
+
+@dataclass(frozen=True)
+class OperationEntry:
+    handle_slot: int
+    state: OperationState = OperationState.RESERVED
+    physical_charge: int = 0
+    terminal_kind: str | None = None
+
+
+_ALLOWED_OWNERS = {
+    HandleRole.JOB_CONTROL: frozenset((Owner.WATCHDOG,)),
+    HandleRole.JOB_CREATE_LEASE: frozenset((Owner.LAUNCHER,)),
+    HandleRole.DIRECT_PROCESS: frozenset((Owner.LAUNCHER, Owner.WATCHDOG)),
+    HandleRole.INITIAL_THREAD: frozenset((Owner.LAUNCHER,)),
+    HandleRole.CHILD_STD_PARENT_COPY: frozenset((Owner.LAUNCHER,)),
+    HandleRole.CHILD_STD_INHERITED: frozenset((Owner.CHILD,)),
+    HandleRole.CAPTURE_READ: frozenset((Owner.CAPTURE,)),
+    HandleRole.COMPLETION: frozenset((Owner.CAPTURE,)),
+    HandleRole.WATCHDOG_CONTROL: frozenset((Owner.WATCHDOG,)),
+    HandleRole.SYNCHRONIZATION: frozenset((Owner.WATCHDOG, Owner.LAUNCHER, Owner.CAPTURE)),
+}
+_TERMINAL = frozenset(("completed", "cancelled", "failed"))
+
+
+class HandleLedger:
+    """One attempt, one trusted serialized controller; not thread-safe.
+
+    Roster slots must include transient duplicate handles, child-side handles
+    separately, all completion resources, and all maximum operation slots.
+    Unused RESERVED slots count against the admitted roster capacity. Bounds
+    are supplied by a reviewed policy; none are selected here. Fixed slots
+    avoid unbounded histories; independently retained receipts are external.
+    The ledger cannot prove actual OS allocation/inheritance/close or memory
+    consumption. The external owner must reserve BEFORE the real operation.
+    """
+
+    def __init__(self, attempt: int, handles: tuple, operations: tuple,
+                 max_handles: int, max_operations: int, max_physical: int):
+        if (type(attempt) is not int or attempt <= 0
+                or any(type(n) is not int or n <= 0
+                       for n in (max_handles, max_operations, max_physical))
+                or type(handles) is not tuple or not 0 < len(handles) <= max_handles
+                or type(operations) is not tuple or len(operations) > max_operations):
+            raise LedgerError("invalid admission")
+        for h in handles:
+            if (type(h) is not HandleEntry or type(h.role) is not HandleRole
+                    or type(h.owner) is not Owner or h.owner not in _ALLOWED_OWNERS[h.role]
+                    or h.state is not HandleState.RESERVED
+                    or h.identity is not None or h.inheritable is not None):
+                raise LedgerError("invalid handle roster")
+        if sum(h.role is HandleRole.JOB_CONTROL for h in handles) != 1:
+            raise LedgerError("require exactly one persistent job owner slot")
+        for op in operations:
+            if (type(op) is not OperationEntry or type(op.handle_slot) is not int
+                    or not 0 <= op.handle_slot < len(handles)
+                    or handles[op.handle_slot].role is not HandleRole.CAPTURE_READ
+                    or op.state is not OperationState.RESERVED
+                    or type(op.physical_charge) is not int or op.physical_charge != 0
+                    or op.terminal_kind is not None):
+                raise LedgerError("invalid operation roster")
+        self._attempt = attempt
+        self._handles = list(handles)
+        self._ops = list(operations)
+        self._max_physical = max_physical
+        self._physical = 0
+        self._failed = False
+
+    def _reject(self, reason):
+        self._failed = True
+        raise LedgerError(reason)
+
+    def _check(self, attempt):
+        if self._failed:
+            raise LedgerError("latched; independent cleanup required")
+        if type(attempt) is not int or attempt != self._attempt:
+            self._reject("wrong attempt")
+
+    def _handle(self, slot):
+        if type(slot) is not int or not 0 <= slot < len(self._handles):
+            self._reject("invalid handle slot")
+        return self._handles[slot]
+
+    def _operation(self, slot):
+        if type(slot) is not int or not 0 <= slot < len(self._ops):
+            self._reject("invalid operation slot")
+        return self._ops[slot]
+
+    def _live_owned(self, slot, owner):
+        h = self._handle(slot)
+        if h.state is not HandleState.LIVE or h.owner is not owner:
+            self._reject("not live and owned")
+        return h
+
+    def adopt_observed(self, attempt, slot, owner, identity, inheritable):
+        """Bind a pre-reserved slot to independently observed acquisition.
+
+        CHILD_STD_PARENT_COPY may be inheritable for the exact allowlist.
+        CHILD_STD_INHERITED is separately charged; its actual flag is recorded,
+        not used as proof of descendant inheritance policy. All other handles
+        must be observed non-inheritable. No broad allowlist is inferred.
+        """
+        self._check(attempt)
+        h = self._handle(slot)
+        if (h.state is not HandleState.RESERVED or h.owner is not owner
+                or type(identity) is not int or identity <= 0
+                or any(x.identity == identity for x in self._handles)
+                or type(inheritable) is not bool
+                or (inheritable and h.role not in (
+                    HandleRole.CHILD_STD_PARENT_COPY, HandleRole.CHILD_STD_INHERITED))):
+            self._reject("invalid acquisition or inheritance")
+        self._handles[slot] = HandleEntry(h.role, owner, HandleState.LIVE,
+                                          identity, inheritable)
+
+    def transfer_observed(self, attempt, slot, owner, new_owner,
+                          exclusive_transfer_observed):
+        """Accounting owner handoff of SAME handle, not OS duplication.
+
+        Any actual duplicated handle needs a separately reserved roster slot.
+        No transfer while an operation still refers to this handle.
+        """
+        self._check(attempt)
+        h = self._live_owned(slot, owner)
+        if (type(new_owner) is not Owner or new_owner is owner
+                or new_owner not in _ALLOWED_OWNERS[h.role]
+                or exclusive_transfer_observed is not True
+                or self._referenced(slot)):
+            self._reject("unproved transfer")
+        self._handles[slot] = HandleEntry(h.role, new_owner, h.state,
+                                          h.identity, h.inheritable)
+
+    def _referenced(self, handle_slot):
+        return any(op.handle_slot == handle_slot and op.state in (
+            OperationState.ACTIVE, OperationState.CANCEL_REQUESTED,
+            OperationState.TERMINAL) for op in self._ops)
+
+    def reserve_operation(self, attempt, op_slot, owner, physical_charge):
+        """Charge buffer/completion-state capacity BEFORE issuing a read.
+
+        Caller additionally reserves overlapping retained/parser allocations
+        outside this handle component. One outstanding operation per read end;
+        operation slots are never reused. Bound includes unissued reservation
+        until independently resolved; a lost call does not release capacity.
+        """
+        self._check(attempt)
+        op = self._operation(op_slot)
+        self._live_owned(op.handle_slot, owner)
+        if (owner is not Owner.CAPTURE or op.state is not OperationState.RESERVED
+                or self._referenced(op.handle_slot)
+                or type(physical_charge) is not int or physical_charge <= 0
+                or physical_charge > self._max_physical - self._physical):
+            self._reject("invalid operation reservation")
+        self._physical += physical_charge
+        self._ops[op_slot] = OperationEntry(op.handle_slot,
+                                            OperationState.ACTIVE, physical_charge)
+
+    def note_cancel_request(self, attempt, op_slot, owner):
+        """Request only: no terminal status or charge release."""
+        self._check(attempt)
+        op = self._operation(op_slot)
+        self._live_owned(op.handle_slot, owner)
+        if op.state is not OperationState.ACTIVE:
+            self._reject("invalid cancellation request")
+        self._ops[op_slot] = OperationEntry(op.handle_slot,
+            OperationState.CANCEL_REQUESTED, op.physical_charge)
+
+    def observe_terminal(self, attempt, op_slot, owner, kind, confirmed):
+        """Authoritative operation completion consumed; normal completion
+        may race a cancellation request. Request return is not completion.
+        An unsuccessful read is lifetime evidence only, never a capture pass.
+        """
+        self._check(attempt)
+        op = self._operation(op_slot)
+        self._live_owned(op.handle_slot, owner)
+        if (op.state not in (OperationState.ACTIVE, OperationState.CANCEL_REQUESTED)
+                or type(kind) is not str or kind not in _TERMINAL
+                or confirmed is not True):
+            self._reject("unproved terminal operation")
+        self._ops[op_slot] = OperationEntry(op.handle_slot,
+            OperationState.TERMINAL, op.physical_charge, kind)
+
+    def release_operation(self, attempt, op_slot, owner, references_stopped,
+                          allocation_released):
+        self._check(attempt)
+        op = self._operation(op_slot)
+        self._live_owned(op.handle_slot, owner)
+        if (op.state is not OperationState.TERMINAL
+                or references_stopped is not True or allocation_released is not True
+                or not 0 < op.physical_charge <= self._physical):
+            self._reject("unproved operation release")
+        self._physical -= op.physical_charge
+        self._ops[op_slot] = OperationEntry(op.handle_slot,
+            OperationState.RELEASED, 0, op.terminal_kind)
+
+    def request_close(self, attempt, slot, owner):
+        """Record intent before owner closes; do not release slot on request."""
+        self._check(attempt)
+        h = self._live_owned(slot, owner)
+        if self._referenced(slot):
+            self._reject("close with live operation references")
+        self._handles[slot] = HandleEntry(h.role, owner, HandleState.CLOSE_PENDING,
+                                          h.identity, h.inheritable)
+
+    def observe_closed(self, attempt, slot, owner, identity, confirmed):
+        """Authoritative close/retirement for this exact slot and identity.
+
+        Child-owned handle retirement is external evidence, not a call to
+        CloseHandle in another process. Unknown close cannot be retried here.
+        """
+        self._check(attempt)
+        h = self._handle(slot)
+        if (h.state is not HandleState.CLOSE_PENDING or h.owner is not owner
+                or type(identity) is not int or h.identity != identity
+                or confirmed is not True or self._referenced(slot)):
+            self._reject("unproved close")
+        self._handles[slot] = HandleEntry(h.role, owner, HandleState.CLOSED,
+                                          h.identity, h.inheritable)
+
+    def all_accounted(self, attempt, unused_slots_independently_confirmed):
+        """Narrow predicate only, not final native/capability acceptance.
+
+        External authenticated roster must prove never-used reserved slots,
+        no untracked handles/operations, exact job emptiness, direct exit,
+        external cleanup and physical release. Never infer these from counts.
+        """
+        self._check(attempt)
+        if (unused_slots_independently_confirmed is not True
+                or self._physical != 0
+                or any(h.state not in (HandleState.RESERVED, HandleState.CLOSED)
+                       for h in self._handles)
+                or any(op.state not in (OperationState.RESERVED, OperationState.RELEASED)
+                       for op in self._ops)):
+            self._reject("unresolved handle or operation")
+        return True
+
+
+# Review boundary: operation slots are bounded total attempts, not a reusable
+# pool. The eventual capture design must choose finite operation count and
+# reserve all handles/resources before launch. Actual overlap/metadata memory
+# and process/handle provenance are external. Unexpected exceptions or
+# interruption require external fail-closed retirement, not retry. No import,
+# test, entry point, Win32 calls, or integration authorized by this draft.
