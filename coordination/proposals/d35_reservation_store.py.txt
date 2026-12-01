@@ -29,9 +29,14 @@ CREATE TABLE reservations (
     approval_digest TEXT UNIQUE NOT NULL,
     scope_digest TEXT NOT NULL,
     scope_bytes BLOB NOT NULL,
-    expires_unix INTEGER NOT NULL,
+    repository_id INTEGER NOT NULL CHECK(repository_id > 0),
+    run_id INTEGER NOT NULL CHECK(run_id > 0),
+    job_id INTEGER NOT NULL CHECK(job_id > 0),
+    attempt INTEGER NOT NULL CHECK(attempt = 1),
+    expires_unix INTEGER NOT NULL CHECK(expires_unix > 0),
     state TEXT NOT NULL CHECK(state IN ('approved','consumed','revoked')),
     consumed_unix INTEGER,
+    UNIQUE(repository_id, run_id, job_id, attempt),
     CHECK((state = 'consumed' AND consumed_unix IS NOT NULL)
        OR (state != 'consumed' AND consumed_unix IS NULL))
 ) STRICT;
@@ -63,7 +68,14 @@ class Consumption:
     approval_id: str
     approval_digest: str
     scope_digest: str
+    repository_id: int
+    run_id: int
+    job_id: int
+    attempt: int
+    expires_unix: int
     consumed_unix: int
+    commit_return_observed_ns: int
+    operation_deadline_ns: int
 
 
 def _hex(value, width):
@@ -96,11 +108,27 @@ def scope_bytes(scope):
                       ensure_ascii=True, allow_nan=False).encode("ascii")
 
 
-def consume(connection, *, approval_id, approval_digest, actual_scope):
+def _before(deadline_ns):
+    now = time.monotonic_ns()
+    if not _positive(deadline_ns) or not _positive(now) or now >= deadline_ns:
+        raise TimeoutError("reservation operation deadline expired")
+    return now
+
+
+def _wall():
+    now = time.time_ns() // 1000000000
+    if not _positive(now):
+        raise ValueError("unavailable trusted wall clock")
+    return now
+
+
+def consume(connection, *, approval_id, approval_digest, actual_scope,
+            approved_expires_unix, deadline_ns):
     """Consume exactly one already-approved record, before any worker activity.
 
     Trusted external caller must authenticate owner approval and actual
     workflow/job/attempt plus resolved revisions and content digests.
+    Authenticate approved_expires_unix as part of the immutable approval.
     Worker cannot access this database, its connection or approval ingestion.
     A caller-provided identifier or digest is not authentication.
 
@@ -109,14 +137,30 @@ def consume(connection, *, approval_id, approval_digest, actual_scope):
     filesystem and no restore/replacement/delete path accessible to workers.
     Controller must independently check database identity and prevent stale
     restoration or rollback of consumed state. SQLite alone cannot do that.
+    Issuance must bind scope bytes to typed identity columns. All approved,
+    revoked, consumed or uncertain execution identities must remain retired
+    or reserved durably: never delete/replace rows, mutate their identity,
+    or reissue under a different approval ID. A unique constraint does not
+    protect against an authorized administrator replacing the store.
+
+    The outer controller owns a nonrenewable absolute monotonic deadline
+    spanning this operation and its disposition. These clock checks and a
+    zero busy timeout do not bound filesystem sync, commit, rollback or
+    response delivery. Independent watchdog and durable unknown-outcome
+    quarantine are mandatory, including if rollback fails.
 
     Any exception, lost response or uncertain commit means deny execution.
     Never retry an ambiguous attempt or return a grant for an existing
     consumed row. The outer controller must preserve failed dispositions.
     """
-    if type(connection) is not sqlite3.Connection or connection.in_transaction:
-        raise ValueError("requires dedicated idle connection")
-    if not _hex(approval_id, 64) or not _hex(approval_digest, 64):
+    _before(deadline_ns)
+    if (type(connection) is not sqlite3.Connection or connection.in_transaction
+            or getattr(connection, "autocommit", None) is not True):
+        raise ValueError("requires dedicated idle Python 3.12+ autocommit connection")
+    if sqlite3.sqlite_version_info < (3, 37, 0):
+        raise ValueError("unsupported SQLite version")
+    if (not _hex(approval_id, 64) or not _hex(approval_digest, 64)
+            or not _positive(approved_expires_unix)):
         raise ValueError("invalid approval identity")
     raw = scope_bytes(actual_scope)
     digest = hashlib.sha256(raw).hexdigest()
@@ -125,31 +169,52 @@ def consume(connection, *, approval_id, approval_digest, actual_scope):
     # silently set weaker mode, attach another database, or create a store.
     journal = connection.execute("PRAGMA main.journal_mode").fetchone()
     sync = connection.execute("PRAGMA main.synchronous").fetchone()
-    if journal != ("delete",) or sync != (3,):
-        raise ValueError("requires verified DELETE journal and EXTRA sync")
+    busy = connection.execute("PRAGMA busy_timeout").fetchone()
+    databases = connection.execute("PRAGMA database_list").fetchall()
+    if (journal != ("delete",) or sync != (3,) or busy != (0,)
+            or len(databases) != 1 or databases[0][1] != "main"
+            or not databases[0][2]):
+        raise ValueError("requires one verified durable main DB, DELETE/EXTRA, no busy wait")
+    # Actual schema, unique index, no triggers or custom connection hooks,
+    # and physical database identity must be independently verified.
+    _before(deadline_ns)
     try:
         connection.execute("BEGIN IMMEDIATE")
-        now = int(time.time())
-        if not _positive(now):
-            raise ValueError("unavailable trusted wall clock")
+        _before(deadline_ns)
+        now = _wall()
         # Atomic compare-and-consume; exact original bytes as well as digest.
         result = connection.execute(
-            "UPDATE reservations SET state='consumed', consumed_unix=? "
+            "UPDATE main.reservations SET state='consumed', consumed_unix=? "
             "WHERE approval_id=? AND approval_digest=? AND scope_digest=? "
-            "AND scope_bytes=? AND state='approved' AND expires_unix>? "
-            "AND consumed_unix IS NULL",
-            (now, approval_id, approval_digest, digest, raw, now))
+            "AND scope_bytes=? AND repository_id=? AND run_id=? AND job_id=? "
+            "AND attempt=? AND state='approved' AND expires_unix=? "
+            "AND expires_unix>? AND consumed_unix IS NULL",
+            (now, approval_id, approval_digest, digest, raw,
+             actual_scope.repository_id, actual_scope.run_id, actual_scope.job_id,
+             actual_scope.attempt, approved_expires_unix, now))
         if result.rowcount != 1:
             raise ValueError("reservation unavailable")
+        _before(deadline_ns)
+        if _wall() >= approved_expires_unix:
+            raise TimeoutError("approval expired before commit")
         connection.execute("COMMIT")
     except BaseException:
         if connection.in_transaction:
             connection.execute("ROLLBACK")
         raise
-    # The controller must retain durable disposition and independently
-    # recheck expiry and actual run identity at the launch boundary.
+    # Commit returned. Late/expired observations reject launch but MUST NOT
+    # revert consumption. The outer owner retains the consumed/unknown state.
+    commit_observed = _before(deadline_ns)
+    if _wall() >= approved_expires_unix:
+        raise TimeoutError("approval expired after commit")
+    _before(deadline_ns)
+    # Independently authenticate actual commit/response provenance and recheck
+    # expiry, scope and work/cleanup budget at the one-shot launch boundary.
     # A successful return is only consumption, not permission to launch.
-    return Consumption(approval_id, approval_digest, digest, now)
+    return Consumption(approval_id, approval_digest, digest,
+                       actual_scope.repository_id, actual_scope.run_id,
+                       actual_scope.job_id, actual_scope.attempt,
+                       approved_expires_unix, now, commit_observed, deadline_ns)
 
 
 # No retry, resurrection, release, deletion, issuance or actual launch.
