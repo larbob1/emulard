@@ -1,0 +1,187 @@
+"""Inert proposed ordinary synthetic unit-test launcher; no entry point.
+
+Not authorized to run. Original harness requires an independent hard cutoff.
+This alternative requires explicit owner adoption of the narrower scope AND
+separate one-time execution approval after independent exact review.
+Only trusted, fixed sources in a network-disabled assistant sandbox; not an
+execution domain for candidate/untrusted code or a D35 capability test.
+Observed deadlines and direct child termination are not hard containment.
+"""
+import hashlib
+import json
+import os
+from pathlib import Path
+import selectors
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+STORE = "3156958068cd1c51b9f9b5e9acb1b2ed2d956b4f"
+HARNESS = "ed94cf47d8362ab69453599b98387ab23f954218"
+CAP = 1048576
+TOTAL_NS = 30_000_000_000
+RESERVE_NS = 5_000_000_000
+BOOT = (
+    "import sys,time\n"
+    "sys.path.insert(0,sys.argv[1])\n"
+    "import d35_reservation_synthetic_harness as h\n"
+    "h.run(sys.argv[1],deadline_ns=int(sys.argv[2]))\n"
+)
+
+
+def _before(deadline):
+    if time.monotonic_ns() >= deadline:
+        raise TimeoutError("observed deadline")
+
+
+def _verify(raw, pin):
+    if type(raw) is not bytes or not 0 < len(raw) <= 65536:
+        raise ValueError("source size")
+    actual = hashlib.sha1(b"blob " + str(len(raw)).encode("ascii") +
+                          b"\0" + raw).hexdigest()
+    if actual != pin:
+        raise ValueError("source identity")
+
+
+def _capture(child, deadline):
+    streams = {child.stdout: bytearray(), child.stderr: bytearray()}
+    total = 0
+    with selectors.DefaultSelector() as sel:
+        for stream in streams:
+            os.set_blocking(stream.fileno(), False)
+            sel.register(stream, selectors.EVENT_READ)
+        while sel.get_map():
+            _before(deadline)
+            remaining = (deadline - time.monotonic_ns()) / 1e9
+            if remaining <= 0:
+                raise TimeoutError("capture deadline")
+            for key, _ in sel.select(min(remaining, 0.1)):
+                _before(deadline)
+                try:
+                    raw = os.read(key.fileobj.fileno(), min(8192, CAP-total+1))
+                except BlockingIOError:
+                    continue
+                if not raw:
+                    sel.unregister(key.fileobj)
+                elif len(raw) > CAP-total:
+                    raise ValueError("combined output exceeds cap")
+                else:
+                    streams[key.fileobj].extend(raw)
+                    total += len(raw)
+    _before(deadline)
+    return bytes(streams[child.stdout]), bytes(streams[child.stderr])
+
+
+def _reject_duplicate(pairs):
+    out = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError("duplicate output key")
+        out[k] = v
+    return out
+
+
+def _markers(out, err):
+    if err or not out.endswith(b"\n"):
+        raise ValueError("unexpected stderr or incomplete output")
+    lines = out[:-1].decode("utf-8", errors="strict").split("\n")
+    if len(lines) != 14:
+        raise ValueError("wrong output count")
+    rows = [json.loads(line, object_pairs_hook=_reject_duplicate) for line in lines]
+    if rows[0] != {"python":"3.13.5", "sqlite":"3.46.1", "blob":STORE}:
+        raise ValueError("unexpected interpreter/library/source")
+    for n, row in enumerate(rows[1:13], 1):
+        if (type(row) is not dict or type(row.get("case")) is not int
+                or row != {"case":n, "result":"pass"}):
+            raise ValueError("invalid case witness")
+    if (type(rows[13]) is not dict or type(rows[13].get("cases")) is not int
+            or rows[13] != {"cases":12, "result":"complete"}):
+        raise ValueError("invalid final witness")
+    return rows
+
+
+def run_once(store_bytes, harness_bytes):
+    """Future reviewed call only; outer owner must authenticate approval.
+
+    Must be invoked once in a verified disposable Linux assistant tool
+    environment with networking disabled, trusted exact interpreter, shared
+    boot/monotonic clock domain, and no external writer to the fresh root.
+    Caller must independently verify these prerequisites before invoking.
+    This function is not an approval/issuance or sandbox mechanism.
+    """
+    start = time.monotonic_ns()
+    total_end = start + TOTAL_NS
+    work_end = total_end - RESERVE_NS
+    if sys.platform != "linux" or sys.version_info[:3] != (3,13,5):
+        raise ValueError("unexpected parent environment")
+    _verify(store_bytes, STORE)
+    _verify(harness_bytes, HARNESS)
+    _before(work_end)
+    root = Path(tempfile.mkdtemp(prefix="d35-unit-"))
+    child = None
+    result = None
+    try:
+        paths = {
+            "d35_reservation_store.py":store_bytes,
+            "d35_reservation_synthetic_harness.py":harness_bytes,
+        }
+        for name, raw in paths.items():
+            p = root/name
+            with p.open("xb") as f:
+                if f.write(raw) != len(raw):
+                    raise OSError("short source write")
+            _verify(p.read_bytes(), STORE if name.startswith("d35_reservation_store") else HARNESS)
+        _before(work_end)
+        # Fixed command; no shell, arbitrary arguments, inherited environment
+        # or interpreter startup site hooks. Root is exclusively owned.
+        child = subprocess.Popen(
+            [sys.executable, "-I", "-B", "-S", "-c", BOOT,
+             str(root), str(work_end)], cwd=root,
+            env={"LANG":"C.UTF-8", "LC_ALL":"C.UTF-8", "TMPDIR":str(root)},
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, close_fds=True)
+        out, err = _capture(child, work_end)
+        _before(work_end)
+        status = child.wait(timeout=max(0, (work_end-time.monotonic_ns())/1e9))
+        _before(work_end)
+        if status != 0:
+            raise ValueError("nonzero child exit")
+        rows = _markers(out, err)
+        _before(work_end)
+        # Only the two staged source files may remain after harness exit.
+        if set(p.name for p in root.iterdir()) != set(paths):
+            raise ValueError("unexpected temporary residue")
+        result = {"rows":rows, "exit_code":status,
+                  "stdout_sha256":hashlib.sha256(out).hexdigest(),
+                  "stderr_sha256":hashlib.sha256(err).hexdigest(),
+                  "stdout_bytes":len(out), "stderr_bytes":len(err)}
+    finally:
+        # Never start another child. Kill only our owned direct child if
+        # still alive; not a descendant/process-tree containment operation.
+        # On unconfirmed exit, do not remove its working directory.
+        if child is not None:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=max(0, (total_end-time.monotonic_ns())/1e9))
+            for stream in (child.stdout, child.stderr):
+                stream.close()
+        _before(total_end)
+        shutil.rmtree(root)
+        if root.exists():
+            raise ValueError("temporary cleanup unverified")
+        _before(total_end)
+    if result is None:
+        raise ValueError("no complete result")
+    result["elapsed_ns"] = time.monotonic_ns()-start
+    result["temporary_root_absent"] = True
+    _before(total_end)
+    return result
+
+
+# No automatic entry point, no actual launch or test performed.
+# Caller must preserve failed/unknown outcome and prohibit retry.
+# Parent cancellation, blocked syscalls, unknown child or cleanup invalidate
+# the run; observed absence is not physical storage release or anti-rollback.
+# No production controller, native validation or gameplay credit.
