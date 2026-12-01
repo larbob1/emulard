@@ -67,6 +67,7 @@ class HandleEntry:
 @dataclass(frozen=True)
 class OperationEntry:
     handle_slot: int
+    completion_slot: int
     state: OperationState = OperationState.RESERVED
     physical_charge: int = 0
     terminal_kind: str | None = None
@@ -119,6 +120,9 @@ class HandleLedger:
             if (type(op) is not OperationEntry or type(op.handle_slot) is not int
                     or not 0 <= op.handle_slot < len(handles)
                     or handles[op.handle_slot].role is not HandleRole.CAPTURE_READ
+                    or type(op.completion_slot) is not int
+                    or not 0 <= op.completion_slot < len(handles)
+                    or handles[op.completion_slot].role is not HandleRole.COMPLETION
                     or op.state is not OperationState.RESERVED
                     or type(op.physical_charge) is not int or op.physical_charge != 0
                     or op.terminal_kind is not None):
@@ -129,14 +133,15 @@ class HandleLedger:
         self._max_physical = max_physical
         self._physical = 0
         self._failed = False
+        self._sealed = False
 
     def _reject(self, reason):
         self._failed = True
         raise LedgerError(reason)
 
     def _check(self, attempt):
-        if self._failed:
-            raise LedgerError("latched; independent cleanup required")
+        if self._failed or self._sealed:
+            raise LedgerError("latched or sealed; no further transition")
         if type(attempt) is not int or attempt != self._attempt:
             self._reject("wrong attempt")
 
@@ -194,15 +199,16 @@ class HandleLedger:
                                           h.identity, h.inheritable)
 
     def _referenced(self, handle_slot):
-        return any(op.handle_slot == handle_slot and op.state in (
+        return any(handle_slot in (op.handle_slot, op.completion_slot) and op.state in (
             OperationState.ACTIVE, OperationState.CANCEL_REQUESTED,
             OperationState.TERMINAL) for op in self._ops)
 
     def reserve_operation(self, attempt, op_slot, owner, physical_charge):
         """Charge buffer/completion-state capacity BEFORE issuing a read.
 
-        Caller additionally reserves overlapping retained/parser allocations
-        outside this handle component. One outstanding operation per read end;
+        Caller additionally reserves other external handle references (including
+        watchdog/synchronization users) and overlapping retained/parser allocations
+        outside this handle component. One outstanding operation per read end and completion slot;
         operation slots are never reused. Bound includes unissued reservation
         until independently resolved; a lost call does not release capacity.
         """
@@ -211,11 +217,13 @@ class HandleLedger:
         self._live_owned(op.handle_slot, owner)
         if (owner is not Owner.CAPTURE or op.state is not OperationState.RESERVED
                 or self._referenced(op.handle_slot)
+                or self._referenced(op.completion_slot)
                 or type(physical_charge) is not int or physical_charge <= 0
                 or physical_charge > self._max_physical - self._physical):
             self._reject("invalid operation reservation")
+        self._live_owned(op.completion_slot, owner)
         self._physical += physical_charge
-        self._ops[op_slot] = OperationEntry(op.handle_slot,
+        self._ops[op_slot] = OperationEntry(op.handle_slot, op.completion_slot,
                                             OperationState.ACTIVE, physical_charge)
 
     def note_cancel_request(self, attempt, op_slot, owner):
@@ -225,7 +233,7 @@ class HandleLedger:
         self._live_owned(op.handle_slot, owner)
         if op.state is not OperationState.ACTIVE:
             self._reject("invalid cancellation request")
-        self._ops[op_slot] = OperationEntry(op.handle_slot,
+        self._ops[op_slot] = OperationEntry(op.handle_slot, op.completion_slot,
             OperationState.CANCEL_REQUESTED, op.physical_charge)
 
     def observe_terminal(self, attempt, op_slot, owner, kind, confirmed):
@@ -240,7 +248,7 @@ class HandleLedger:
                 or type(kind) is not str or kind not in _TERMINAL
                 or confirmed is not True):
             self._reject("unproved terminal operation")
-        self._ops[op_slot] = OperationEntry(op.handle_slot,
+        self._ops[op_slot] = OperationEntry(op.handle_slot, op.completion_slot,
             OperationState.TERMINAL, op.physical_charge, kind)
 
     def release_operation(self, attempt, op_slot, owner, references_stopped,
@@ -253,7 +261,7 @@ class HandleLedger:
                 or not 0 < op.physical_charge <= self._physical):
             self._reject("unproved operation release")
         self._physical -= op.physical_charge
-        self._ops[op_slot] = OperationEntry(op.handle_slot,
+        self._ops[op_slot] = OperationEntry(op.handle_slot, op.completion_slot,
             OperationState.RELEASED, 0, op.terminal_kind)
 
     def request_close(self, attempt, slot, owner):
@@ -295,6 +303,7 @@ class HandleLedger:
                 or any(op.state not in (OperationState.RESERVED, OperationState.RELEASED)
                        for op in self._ops)):
             self._reject("unresolved handle or operation")
+        self._sealed = True
         return True
 
 
