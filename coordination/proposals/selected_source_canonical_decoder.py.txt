@@ -1,0 +1,159 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# INERT REVIEW TEXT (.py.txt); not a registered module or executable.
+# Slice A: producer canonical JSON decoding only. No acceptance decision.
+import json
+
+MAX_BYTES = 524288
+MAX_DEPTH = 16
+MAX_ITEMS = 1024
+MAX_TOKEN = 512
+MAX_DIGITS = 10
+
+
+class ReceiptSyntax(ValueError):
+    """Fixed non-sensitive reason code; never echo input bytes."""
+
+
+def _need(condition, reason):
+    if not condition:
+        raise ReceiptSyntax(reason)
+
+
+def _printable_ascii(value):
+    return all(32 <= ord(ch) <= 126 for ch in value)
+
+
+class _Decoder:
+    def __init__(self, raw):
+        self.raw = raw
+        self.pos = 0
+        self.end = len(raw)
+
+    def _peek(self):
+        return self.raw[self.pos] if self.pos < self.end else -1
+
+    def _take(self, byte):
+        _need(self._peek() == byte, "expected_delimiter")
+        self.pos += 1
+
+    def _string(self):
+        start = self.pos
+        self._take(34)
+        escaped = False
+        # Scan bounded encoded content before delegating a single string.
+        # No generic JSON document decoder or unbounded string capture.
+        while True:
+            c = self._peek()
+            _need(c != -1, "unterminated_string")
+            if not escaped and c == 34:
+                self.pos += 1
+                break
+            _need(self.pos - start - 1 < MAX_TOKEN, "string_token_limit")
+            _need(c >= 32, "raw_control")
+            self.pos += 1
+            if escaped:
+                escaped = False
+            elif c == 92:
+                escaped = True
+        token = self.raw[start:self.pos]
+        try:
+            value = json.loads(token.decode("ascii"))
+        except (ValueError, UnicodeError):
+            raise ReceiptSyntax("invalid_string") from None
+        _need(type(value) is str and len(value) <= MAX_TOKEN, "decoded_string_limit")
+        _need(_printable_ascii(value), "decoded_nonprintable_or_nonascii")
+        return value
+
+    def _number(self):
+        start = self.pos
+        # v1 has only nonnegative integers; reject sign, fraction, exponent.
+        while 48 <= self._peek() <= 57:
+            _need(self.pos - start < MAX_DIGITS, "integer_token_limit")
+            self.pos += 1
+        token = self.raw[start:self.pos]
+        _need(bool(token), "invalid_integer")
+        _need(len(token) == 1 or token[0] != 48, "leading_zero")
+        return int(token)
+
+    def _literal(self, spelling, value):
+        _need(self.raw.startswith(spelling, self.pos), "invalid_literal")
+        self.pos += len(spelling)
+        return value
+
+    def _array(self, depth):
+        _need(depth <= MAX_DEPTH, "depth_limit")
+        self._take(91)
+        result = []
+        if self._peek() == 93:
+            self.pos += 1
+            return result
+        while True:
+            _need(len(result) < MAX_ITEMS, "array_entry_limit")
+            result.append(self._value(depth))
+            if self._peek() == 93:
+                self.pos += 1
+                return result
+            self._take(44)
+
+    def _object(self, depth):
+        _need(depth <= MAX_DEPTH, "depth_limit")
+        self._take(123)
+        result = {}
+        if self._peek() == 125:
+            self.pos += 1
+            return result
+        while True:
+            _need(len(result) < MAX_ITEMS, "object_entry_limit")
+            key = self._string()
+            # Check decoded key before parsing/retaining its value.
+            _need(key not in result, "duplicate_decoded_key")
+            self._take(58)
+            result[key] = self._value(depth)
+            if self._peek() == 125:
+                self.pos += 1
+                return result
+            self._take(44)
+
+    def _value(self, parent_depth):
+        c = self._peek()
+        if c == 123:
+            return self._object(parent_depth + 1)
+        if c == 91:
+            return self._array(parent_depth + 1)
+        if c == 34:
+            return self._string()
+        if 48 <= c <= 57:
+            return self._number()
+        if c == 116:
+            return self._literal(b"true", True)
+        if c == 102:
+            return self._literal(b"false", False)
+        # No null, negative values, floats, exponents, nonfinite numbers,
+        # whitespace, or unknown literal spellings in this v1 grammar.
+        raise ReceiptSyntax("invalid_value")
+
+
+def decode_producer_json(raw):
+    """Return a syntax-checked object, NOT a validated receipt.
+
+    Input must already have been acquired under a separately enforced
+    transport byte bound. This checks existing bytes; it cannot undo
+    an upstream unbounded allocation. No file or network access here.
+    """
+    _need(type(raw) is bytes, "input_type")
+    _need(0 < len(raw) <= MAX_BYTES, "receipt_byte_limit")
+    _need(raw.isascii(), "nonascii_wire")
+    decoder = _Decoder(raw)
+    _need(decoder._peek() == 123, "root_not_object")
+    value = decoder._value(0)
+    _need(decoder.pos == decoder.end, "trailing_bytes")
+    canonical = json.dumps(
+        value, sort_keys=True, ensure_ascii=True, separators=(",", ":"),
+        allow_nan=False,
+    ).encode("ascii")
+    _need(canonical == raw, "noncanonical_bytes")
+    return value
+
+
+# No CLI, import-time invocation, receipt authentication, schema fields,
+# root/path collection, subprocess, side effects or accept/approve flag.
