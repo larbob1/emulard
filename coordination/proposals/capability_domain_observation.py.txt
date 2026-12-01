@@ -1,0 +1,124 @@
+"""Inert D35 read-only Linux cgroup v2 observation component.
+
+Kernel reference: https://docs.kernel.org/admin-guide/cgroup-v2.html
+The populated field covers live processes in the domain and descendants.
+It does not establish resource release, process exit/reaping, or that all
+intended processes remained in the domain.
+
+Only use in a separately approved isolated supervisor. Caller must
+independently verify the cgroup2 mount and dedicated non-root domain, own
+the stable directory descriptor and exclude migration/repopulation and
+concurrent descriptor changes. Device/inode equality alone is not proof
+of cgroup2 provenance. No arbitrary pathname input, writes, creation,
+termination, polling loop, process launch or permission modification.
+"""
+from dataclasses import dataclass
+import hashlib
+import os
+import re
+import stat
+import time
+
+MAX_EVENTS_BYTES = 4096
+
+
+@dataclass(frozen=True)
+class Observation:
+    device: int
+    inode: int
+    started_ns: int
+    finished_ns: int
+    populated: bool
+    raw_events: bytes
+
+    def metadata(self):
+        return {
+            "device": self.device,
+            "inode": self.inode,
+            "started_ns": self.started_ns,
+            "finished_ns": self.finished_ns,
+            "populated": self.populated,
+            "events_bytes": len(self.raw_events),
+            "events_sha256": hashlib.sha256(self.raw_events).hexdigest(),
+        }
+
+
+def parse_populated(raw):
+    """Reject malformed, duplicate or missing fields, never default to empty."""
+    if (type(raw) is not bytes or not 1 <= len(raw) <= MAX_EVENTS_BYTES
+            or not raw.endswith(b"\n")):
+        raise ValueError("invalid cgroup.events length or framing")
+    fields = {}
+    for line in raw[:-1].split(b"\n"):
+        if re.fullmatch(rb"[a-z][a-z0-9_]* [0-9]{1,20}", line) is None:
+            raise ValueError("invalid cgroup.events field")
+        key, value = line.split(b" ")
+        if key in fields:
+            raise ValueError("duplicate cgroup.events field")
+        fields[key] = value
+    if fields.get(b"populated") not in (b"0", b"1"):
+        raise ValueError("missing or invalid populated value")
+    if b"frozen" in fields and fields[b"frozen"] not in (b"0", b"1"):
+        raise ValueError("invalid frozen value")
+    # Unknown numeric fields remain in the original raw evidence.
+    return fields[b"populated"] == b"1"
+
+
+def _verify_directory(fd, expected):
+    if type(fd) is not int or fd < 0:
+        raise ValueError("invalid directory descriptor")
+    if (type(expected) is not tuple or len(expected) != 2
+            or any(type(n) is not int or n < 0 for n in expected)
+            or expected[1] == 0):
+        raise ValueError("invalid expected domain identity")
+    info = os.fstat(fd)
+    if (not stat.S_ISDIR(info.st_mode)
+            or (info.st_dev, info.st_ino) != expected):
+        raise ValueError("domain identity mismatch")
+
+
+def observe(directory_fd, *, expected_identity, deadline_ns):
+    """Read one bounded kernel observation, not a cleanup verdict.
+
+    deadline_ns is a caller-supplied absolute monotonic deadline.
+    Checks are observational; a kernel operation may exceed the deadline.
+    Caller must independently enforce the whole-operation watchdog and
+    cleanup reserve. Any exception is unavailable evidence, not emptiness.
+    """
+    if type(deadline_ns) is not int:
+        raise ValueError("invalid deadline")
+    started = time.monotonic_ns()
+    if started >= deadline_ns:
+        raise TimeoutError("observation deadline expired")
+    _verify_directory(directory_fd, expected_identity)
+    fd = os.open("cgroup.events", os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW,
+                 dir_fd=directory_fd)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_dev != expected_identity[0]:
+            raise ValueError("unexpected events file")
+        data = bytearray()
+        while True:
+            if time.monotonic_ns() >= deadline_ns:
+                raise TimeoutError("observation deadline expired")
+            chunk = os.read(fd, MAX_EVENTS_BYTES + 1 - len(data))
+            if not chunk:
+                break
+            data.extend(chunk)
+            if len(data) > MAX_EVENTS_BYTES:
+                raise ValueError("events evidence exceeds bound")
+        raw = bytes(data)
+        populated = parse_populated(raw)
+    finally:
+        os.close(fd)
+    _verify_directory(directory_fd, expected_identity)
+    finished = time.monotonic_ns()
+    if finished >= deadline_ns:
+        raise TimeoutError("observation deadline expired")
+    return Observation(*expected_identity, started, finished, populated, raw)
+
+
+# A populated=False observation is only one instantaneous kernel fact.
+# Do not infer successful termination, no escaped processes, cleanup of
+# deleted-open files, quota release, descriptor closure or future emptiness.
+# Record unavailable evidence independently; never synthesize populated=0.
