@@ -1,0 +1,111 @@
+"""Inert D35 dedicated worker-domain stop request. Not approved to run.
+
+Reference: https://docs.kernel.org/admin-guide/cgroup-v2.html
+Only for a separately authorized disposable supervisor-owned child domain.
+The trusted independent cleanup owner must verify actual cgroup2 provenance,
+durable exact creation ownership, exclusive stable parent/child descriptors,
+closed admission, and absence of unrelated processes in the subtree before
+invocation. The supervisor/watchdog must remain outside the child domain.
+No arbitrary process IDs or filesystem paths, parent actions, migration,
+process launch, fallback, retry, or entry point.
+"""
+from dataclasses import dataclass
+import os
+import re
+import stat
+import time
+
+
+@dataclass(frozen=True)
+class StopRequest:
+    parent_identity: tuple
+    child_identity: tuple
+    child_name: str
+    reservation_digest: str
+    reason: str
+    write_started_ns: int
+    write_finished_ns: int
+    verified_ns: int
+
+
+def _directory(fd, expected):
+    if (type(fd) is not int or fd < 0 or type(expected) is not tuple
+            or len(expected) != 2 or any(type(v) is not int or v < 0
+                                         for v in expected)
+            or expected[1] == 0):
+        raise ValueError("invalid domain identity")
+    info = os.fstat(fd)
+    if (not stat.S_ISDIR(info.st_mode)
+            or (info.st_dev, info.st_ino) != expected):
+        raise ValueError("domain identity mismatch")
+
+
+def _verify(parent_fd, child_fd, parent_identity, child_identity, child_name):
+    _directory(parent_fd, parent_identity)
+    _directory(child_fd, child_identity)
+    if child_identity == parent_identity or child_identity[0] != parent_identity[0]:
+        raise ValueError("not a distinct same-device child")
+    info = os.stat(child_name, dir_fd=parent_fd, follow_symlinks=False)
+    if (not stat.S_ISDIR(info.st_mode)
+            or (info.st_dev, info.st_ino) != child_identity):
+        raise ValueError("reserved name identity mismatch")
+
+
+def _before(deadline_ns):
+    if type(deadline_ns) is not int:
+        raise ValueError("invalid deadline")
+    now = time.monotonic_ns()
+    if now >= deadline_ns:
+        raise TimeoutError("stop request deadline expired")
+    return now
+
+
+def request_stop(parent_fd, child_fd, *, parent_identity, child_identity,
+                 child_name, reservation_digest, reason, deadline_ns):
+    """Submit one stop request to the exact owned domain.
+
+    The caller authenticates the reservation and durable one-shot cleanup
+    disposition before invocation; a syntactically valid digest is not
+    authentication. The caller prevents replacement, migration and new
+    admission throughout. This is not a hard watchdog: kernel operations
+    can block. The external cleanup owner must be independently capable of
+    disposing of the isolated environment if this call fails or stalls.
+    A failed, interrupted, or late operation has unknown outcome and
+    blocks progression. Never retry or infer successful exit from a write.
+    """
+    if (type(child_name) is not str
+            or re.fullmatch(r"d35-[0-9a-f]{32}", child_name) is None
+            or type(reservation_digest) is not str
+            or re.fullmatch(r"[0-9a-f]{64}", reservation_digest) is None
+            or type(reason) is not str
+            or reason not in ("deadline", "output_limit", "capture_error",
+                              "probe_failure", "controller_failure")):
+        raise ValueError("invalid stop request identity or reason")
+    _before(deadline_ns)
+    _verify(parent_fd, child_fd, parent_identity, child_identity, child_name)
+    fd = os.open("cgroup.kill", os.O_WRONLY | os.O_CLOEXEC | os.O_NOFOLLOW,
+                 dir_fd=child_fd)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_dev != child_identity[0]:
+            raise ValueError("unexpected stop control")
+        _verify(parent_fd, child_fd, parent_identity, child_identity, child_name)
+        started = _before(deadline_ns)
+        # Kernel subtree termination request. No PID enumeration or
+        # alternate operation for unsupported/threaded configurations.
+        if os.write(fd, b"1") != 1:
+            raise OSError("incomplete stop request")
+        finished = _before(deadline_ns)
+    finally:
+        os.close(fd)
+    _verify(parent_fd, child_fd, parent_identity, child_identity, child_name)
+    verified = _before(deadline_ns)
+    return StopRequest(parent_identity, child_identity, child_name,
+                       reservation_digest, reason, started, finished, verified)
+
+
+# A returned record describes a submitted request only. It does not
+# establish direct process exit, reaping, actual empty subtree, expected
+# probe outcome, resource release or cleanup completion. Independently
+# observe these before retirement; never convert a timed-out native case
+# into a pass because subsequent termination succeeded.
