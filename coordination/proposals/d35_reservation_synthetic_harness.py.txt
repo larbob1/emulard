@@ -1,0 +1,252 @@
+"""D35 inert synthetic reservation harness; not approved for execution.
+
+Pin: reservation blob 3156958068cd1c51b9f9b5e9acb1b2ed2d956b4f.
+Future external launcher must authenticate exact staged module/harness
+bytes, provide an isolated fresh writable root, independent hard 30s
+cutoff, aggregate output limit and no network/credentials. No owner host.
+No production DB, no worker launch, no installation, no automatic retry.
+No entry point: call run only after exact review and explicit approval.
+"""
+from contextlib import closing
+from dataclasses import replace
+import hashlib
+import json
+import sqlite3
+import tempfile
+import threading
+import time
+from pathlib import Path
+import d35_reservation_store as store
+
+A = "a" * 64
+B = "b" * 64
+C = "c" * 64
+D = "d" * 64
+SCOPE = store.Scope(1, 2, 3, "1"*40, "2"*40, "3"*40, "4"*40,
+                    "5"*40, "6"*64, "7"*64, "8"*64, "9"*64,
+                    4, 5, 1, "capability-only")
+PIN = "3156958068cd1c51b9f9b5e9acb1b2ed2d956b4f"
+
+
+def require(condition, message):
+    if condition is not True:
+        raise AssertionError(message)
+
+
+def reject(call, kind, message=None):
+    try:
+        call()
+    except kind as exc:
+        require(type(exc) is kind, "wrong exception type")
+        if message is not None:
+            require(str(exc) == message, "wrong rejection reason")
+        return exc
+    raise AssertionError("unexpected success")
+
+
+def connect(path, *, autocommit=True):
+    c = sqlite3.connect(path, autocommit=autocommit, timeout=0)
+    try:
+        require(c.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",),
+                "journal configuration")
+        c.execute("PRAGMA synchronous=EXTRA")
+        c.execute("PRAGMA busy_timeout=0")
+        return c
+    except BaseException:
+        c.close()
+        raise
+
+
+def insert(c, expiry, *, approval=A, digest=B, scope=SCOPE, state="approved"):
+    raw = store.scope_bytes(scope)
+    c.execute(
+        "INSERT INTO main.reservations "
+        "(approval_id,approval_digest,scope_digest,scope_bytes,repository_id,"
+        "run_id,job_id,attempt,expires_unix,state,consumed_unix) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,NULL)",
+        (approval,digest,hashlib.sha256(raw).hexdigest(),raw,
+         scope.repository_id,scope.run_id,scope.job_id,scope.attempt,expiry,state))
+
+
+def state(path, expected):
+    with closing(connect(path)) as c:
+        rows = c.execute(
+            "SELECT state, consumed_unix FROM main.reservations").fetchall()
+    require(len(rows) == 1 and rows[0][0] == expected, "wrong stored state")
+    require((type(rows[0][1]) is int) if expected == "consumed"
+            else rows[0][1] is None, "wrong consumption timestamp")
+
+
+def consume(c, expiry, deadline, *, approval=A, digest=B, scope=SCOPE):
+    return store.consume(c, approval_id=approval, approval_digest=digest,
+                         actual_scope=scope, approved_expires_unix=expiry,
+                         deadline_ns=deadline)
+
+
+def contention(path, expiry, deadline):
+    # One winner holds a genuine BEGIN IMMEDIATE write transaction when
+    # the independent losing connection attempts the same reservation.
+    # A controlled clock seam coordinates the bounded observation only.
+    entered, release = threading.Event(), threading.Event()
+    results = []
+    original_wall = store._wall
+    winner_id = None
+
+    def wall():
+        if threading.get_ident() == winner_id and not entered.is_set():
+            entered.set()
+            if not release.wait(2):
+                raise TimeoutError("contention coordination timeout")
+        return original_wall()
+
+    def winner():
+        nonlocal winner_id
+        winner_id = threading.get_ident()
+        try:
+            with closing(connect(path)) as c:
+                results.append(consume(c, expiry, deadline))
+        except BaseException as exc:
+            results.append(exc)
+
+    # Prepare the losing independent connection before acquiring the lock;
+    # avoid making configuration failure appear as actual BEGIN contention.
+    with closing(connect(path)) as loser:
+        store._wall = wall
+        t = threading.Thread(target=winner, name="synthetic-writer")
+        try:
+            t.start()
+            require(entered.wait(2), "winner did not reach held transaction")
+            error = reject(lambda: consume(loser, expiry, deadline),
+                           sqlite3.OperationalError)
+            require(error.sqlite_errorcode == sqlite3.SQLITE_BUSY,
+                    "not genuine SQLITE_BUSY")
+            require(loser.in_transaction is False, "loser transaction left open")
+        finally:
+            release.set()
+            t.join(2)
+            store._wall = original_wall
+        require(not t.is_alive(), "writer did not finish")
+    require(len(results) == 1 and type(results[0]) is store.Consumption,
+            "no unique successful writer")
+    state(path, "consumed")
+
+
+def late_commit(path, expiry, deadline):
+    # Pin-specific call sequence: entry, pre-BEGIN, post-BEGIN, pre-COMMIT,
+    # post-COMMIT. Inject only at the fifth _before observation and prove
+    # the committed row is visible on a fresh independent connection.
+    original = store._before
+    calls = 0
+    with closing(connect(path)) as c:
+        def before(value):
+            nonlocal calls
+            calls += 1
+            if calls == 5:
+                require(c.in_transaction is False, "COMMIT not returned")
+                state(path, "consumed")
+                raise TimeoutError("synthetic postcommit late observation")
+            return original(value)
+        store._before = before
+        try:
+            reject(lambda: consume(c, expiry, deadline), TimeoutError,
+                   "synthetic postcommit late observation")
+        finally:
+            store._before = original
+    require(calls == 5, "incorrect clock seam coverage")
+    state(path, "consumed")
+    # No further consumption request or resurrection after simulated ambiguity.
+
+
+def run_case(case, path, expiry, deadline):
+    with closing(connect(path)) as c:
+        c.executescript(store.SCHEMA)
+        if case == 5:
+            expiry = int(time.time()) - 1
+        insert(c, expiry, state="revoked" if case == 6 else "approved")
+
+    if case == 8:
+        contention(path, expiry, deadline)
+        return
+    if case == 12:
+        late_commit(path, expiry, deadline)
+        return
+
+    with closing(connect(path, autocommit=False if case == 9 else True)) as c:
+        if case == 1:
+            result = consume(c, expiry, deadline)
+            require(type(result) is store.Consumption and
+                    result.approval_id == A and result.scope_digest ==
+                    hashlib.sha256(store.scope_bytes(SCOPE)).hexdigest(),
+                    "incorrect consumption receipt")
+            reject(lambda: consume(c, expiry, deadline), ValueError,
+                   "reservation unavailable")
+        elif case == 2:
+            reject(lambda: consume(c, expiry, deadline,
+                                   scope=replace(SCOPE, policy_digest="e"*64)),
+                   ValueError, "reservation unavailable")
+        elif case == 3:
+            reject(lambda: consume(c, expiry, deadline, approval=C),
+                   ValueError, "reservation unavailable")
+        elif case == 4:
+            reject(lambda: consume(c, expiry+1, deadline),
+                   ValueError, "reservation unavailable")
+        elif case in (5, 6):
+            reject(lambda: consume(c, expiry, deadline),
+                   ValueError, "reservation unavailable")
+        elif case == 7:
+            exc = reject(lambda: insert(c, expiry, approval=C, digest=D,
+                                        scope=replace(SCOPE, policy_digest="e"*64)),
+                         sqlite3.IntegrityError)
+            require(exc.sqlite_errorcode == sqlite3.SQLITE_CONSTRAINT_UNIQUE,
+                    "not logical execution uniqueness constraint")
+        elif case == 9:
+            reject(lambda: consume(c, expiry, deadline), ValueError,
+                   "requires dedicated idle Python 3.12+ autocommit connection")
+        elif case == 10:
+            message = "requires one verified durable main DB, DELETE/EXTRA, no busy wait"
+            c.execute("PRAGMA busy_timeout=1")
+            reject(lambda: consume(c, expiry, deadline), ValueError, message)
+            c.execute("PRAGMA busy_timeout=0")
+            c.execute("PRAGMA synchronous=FULL")
+            reject(lambda: consume(c, expiry, deadline), ValueError, message)
+            c.execute("PRAGMA synchronous=EXTRA")
+            require(c.execute("PRAGMA journal_mode=TRUNCATE").fetchone() ==
+                    ("truncate",), "journal negative setup")
+            reject(lambda: consume(c, expiry, deadline), ValueError, message)
+            require(c.execute("PRAGMA journal_mode=DELETE").fetchone() ==
+                    ("delete",), "journal restoration")
+        elif case == 11:
+            reject(lambda: consume(c, expiry, time.monotonic_ns()),
+                   TimeoutError, "reservation operation deadline expired")
+        else:
+            raise AssertionError("invalid fixed case")
+    state(path, "consumed" if case == 1 else "revoked" if case == 6 else "approved")
+
+
+def run(root, *, deadline_ns):
+    """Future independently authorized single execution, no automatic entry."""
+    import sys
+    require(sys.version_info >= (3, 12), "unsupported Python")
+    require(sqlite3.sqlite_version_info >= (3, 37, 0), "unsupported SQLite")
+    # Exact module bytes checked by trusted outer staging before import.
+    # This redundant check does not authenticate the loader or environment.
+    raw = Path(store.__file__).read_bytes()
+    git_blob = hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest()
+    require(git_blob == PIN, "reservation blob mismatch")
+    store._before(deadline_ns)
+    print(json.dumps({"python":sys.version.split()[0],
+                      "sqlite":sqlite3.sqlite_version,"blob":git_blob}), flush=True)
+    with tempfile.TemporaryDirectory(dir=root, prefix="d35-synthetic-") as temp:
+        expiry = int(time.time()) + 60
+        for case in range(1, 13):
+            store._before(deadline_ns)
+            run_case(case, Path(temp) / ("case-%02d.sqlite" % case), expiry, deadline_ns)
+            store._before(deadline_ns)
+            print(json.dumps({"case":case,"result":"pass"}), flush=True)
+    store._before(deadline_ns)
+    print(json.dumps({"cases":12,"result":"complete"}), flush=True)
+
+
+# Output must be independently captured, direct exit observed, and temporary
+# storage cleanup independently checked. A case marker is not a launch grant,
+# physical durability test, watchdog proof or native validation result.
