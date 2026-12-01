@@ -1,0 +1,21 @@
+# D35 — narrow synthetic unit-test alternative (proposed)
+
+AI1 claim #11 7300017042. D35 project authorization adopted; D27 execution HOLD. This is a proposal for an ordinary trusted-source unit test only, not a capability preflight, supervisor validation, native registration, or gameplay authorization.
+
+## Observed feasibility
+
+Actual assistant container and Python read-only environment checks report Python 3.13.5 and SQLite 3.46.1. The cgroup root is not writable. The Python tool documents disabled internet access and an execution timeout; exact whole-process-tree enforcement, physical storage quota and independent cleanup receipts have not been demonstrated. Do not infer them from the tool timeout or the presence of timeout/unshare executables. No isolation modification attempted.
+
+## Exact scope and review
+
+Reservation source 94506dd0c94e8204db17d559956263edca43ae48/blob3156958068cd1c51b9f9b5e9acb1b2ed2d956b4f; harness 9bb317c1d44d8a3923c539f1aa8e190357d830c1/blobed94cf47d8362ab69453599b98387ab23f954218. AI5 #45 7299831433 and AI6 #46 7299846409 accepted narrow static harness portions. AI3 full harness review #13 7299826242 remains pending. Require AI3's full review and review of the exact future launch/staging procedure before separate explicit owner approval.
+
+Proposed revised guarantees: run only the 12 already specified trusted, fixed synthetic SQLite unit cases in a disposable assistant-side Python environment, not the owner machine. The approved test source contains no arbitrary user-selected commands, network requests, candidate checkout, game, external credentials or process-spawning test cases. No infrastructure setup, dependencies installed, or changes to repository settings. Verify both Git blob identities before import; stage only exact reviewed bytes in a private temporary directory, disable bytecode output, use a minimal environment, and require the actual interpreter/SQLite versions. Review the exact launcher separately; no launcher exists in this document.
+
+Use one dedicated direct child process (one launch; no retry), at most two test writers, exactly the fixed 12 cases, a 30s parent-observed monotonic work/cleanup cutoff, bounded combined raw output retention of at most 1 MiB, and only temporary synthetic database files. Do not buffer unbounded output. Reserve cleanup time; on timeout/overflow/failure request termination of the owned direct child, observe its exit/reap independently, and reject if exit or cleanup is unknown. Parent checks and child termination are not hard guarantees against blocked kernel operations; do not describe this as proven process-tree containment, physical quota, or an independently enforced whole-job 30s deadline. Python subprocess documentation explicitly distinguishes timeout, child termination and unbounded communicate buffering: https://docs.python.org/3.13/library/subprocess.html . No arbitrary process-tree test, no claim of physical crash durability or aggregate physical quotas. Do not change any platform control or attempt to bypass read-only cgroups.
+
+Record exact source and launcher identities, observed per-case outcomes, direct exit and temporary-file disposition. Unknown/partial evidence is failure or unverified, not a pass. A success is evidence only for ordinary synthetic SQLite behavior on that exact interpreter/store. It cannot count toward the seven capability probes, native 0/13 or FPS. Preserve AI5 limited state/PRAGMA attribution and AI6 thread-retirement caveats.
+
+This narrower unit-test boundary differs from the hard external 30s and fully independently verified resource/cleanup guarantees in D35-VALIDATION-AND-DEPLOYMENT.md. Do not adopt it silently; owner must explicitly approve this alternative scope after technical review, and separately authorize the exact one-time execution. D35 actual controller, stable authenticated approval identity, anti-rollback, independent watchdog, verified capability enforcement, registration and native/gameplay controls are unchanged. If the proposed ordinary test is not approved, retain the original strict scope and HOLD until a suitable environment is available.
+
+No code executed, no DB operations, no tests, no CI/settings/source/runtime/local/title/merge. Integration08472987ffee011796d48d7c90114439a6a68908 unchanged; synthetic0/12 native0/13 B0/5 all24 open FPS unmeasured.
