@@ -1,0 +1,150 @@
+"""Inert D35 prelaunch composition; no launch authority or entry point.
+
+Future reviewed staging must authenticate these exact module blobs:
+capability_lifecycle: 2e1ffec3d9ad7b2b201c9b667fdd02304649a935
+capability_domain_provision: cdadf69450ceaa4ce9b1f50223ddccc80a6594f8
+capability_limit_readback: a05a64968df60c7b7469d8030fba269fd1b45884
+capability_domain_observation: 85f3bf9053edae0a0e89be3d3800cba185dd900e
+Names/imports alone do not authenticate them. No modules staged here.
+
+The exclusive trusted supervisor must authenticate an already-consumed
+reservation, exact policy, durable precreation ownership, cgroup2
+delegation and independent outer cleanup/watchdog before constructing or
+calling this component. No candidate code, process attachment or launch.
+"""
+from dataclasses import dataclass
+import hashlib
+import json
+import os
+import re
+
+from capability_lifecycle import Lifecycle
+from capability_domain_provision import provision_empty_child
+from capability_limit_readback import read_local_limits, matches_local_limits
+from capability_domain_observation import observe
+
+FIELDS = frozenset(("memory_bytes", "swap_bytes", "tasks", "cpu_quota_us",
+                    "cpu_period_us", "cpu_burst_us"))
+
+
+def _hex(value):
+    return type(value) is str and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
+def _policy_bytes(policy):
+    if type(policy) is not dict or set(policy) != FIELDS:
+        raise ValueError("incorrect local policy roster")
+    if any(type(v) is not int or not 0 <= v < (1 << 63)
+           for v in policy.values()):
+        raise ValueError("invalid local policy integer")
+    if (policy["swap_bytes"] != 0 or policy["cpu_burst_us"] != 0
+            or any(policy[k] == 0 for k in FIELDS - {"swap_bytes", "cpu_burst_us"})):
+        raise ValueError("unsupported local profile")
+    return json.dumps(policy, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=True).encode("ascii")
+
+
+@dataclass(frozen=True)
+class Ownership:
+    reservation_digest: str
+    local_policy_digest: str
+    ordinal: int
+    child_name: str
+    parent_identity: tuple
+    durable_record_digest: str
+
+
+@dataclass(frozen=True)
+class Prepared:
+    ownership: Ownership
+    slot: object
+    child_fd: int
+    child_identity: tuple
+    before: object
+    limits: object
+    after: object
+
+
+class Prelaunch:
+    """Exclusive caller; one instance per consumed attempt.
+
+    Prepared means only successful local provisioning/readback and two
+    unpopulated observations. It is not proof of effective ancestor limits,
+    physical quota, actual ownership, continuous emptiness or authorization.
+    The caller must retain the raw observations and independently verify
+    these other gates before any future separately approved launch.
+    """
+
+    def __init__(self, *, reservation_digest, local_policy_digest, policy,
+                 job_deadline_ns, work_ns, cleanup_ns, final_ns):
+        if not _hex(reservation_digest) or not _hex(local_policy_digest):
+            raise ValueError("invalid digest")
+        raw = _policy_bytes(policy)
+        if hashlib.sha256(raw).hexdigest() != local_policy_digest:
+            raise ValueError("local policy mismatch")
+        self._raw_policy = raw
+        self._reservation = reservation_digest
+        self._policy_digest = local_policy_digest
+        self.lifecycle = Lifecycle(reservation_digest=reservation_digest,
+                                   job_deadline_ns=job_deadline_ns,
+                                   work_ns=work_ns, cleanup_ns=cleanup_ns,
+                                   final_ns=final_ns)
+
+    def prepare(self, parent_fd, ownership):
+        """Provision one slot after independent durable ownership recording.
+
+        Caller owns parent_fd and must know the reserved name and ownership
+        outcome before any operation. On failure, the independent cleanup
+        owner dispositions partial/ambiguous creation; no retry or deletion
+        is attempted here. Returned child_fd belongs to the trusted caller.
+        """
+        child_fd = None
+        try:
+            if (type(ownership) is not Ownership
+                    or ownership.reservation_digest != self._reservation
+                    or ownership.local_policy_digest != self._policy_digest
+                    or not _hex(ownership.durable_record_digest)
+                    or type(ownership.ordinal) is not int
+                    or type(ownership.child_name) is not str
+                    or re.fullmatch(r"d35-[0-9a-f]{32}", ownership.child_name) is None):
+                raise ValueError("incorrect ownership binding")
+            slot = self.lifecycle.admit(domain_identity=ownership.child_name)
+            if slot.ordinal != ownership.ordinal:
+                raise ValueError("incorrect reserved slot")
+            deadline = slot.work_deadline_ns
+            policy = json.loads(self._raw_policy)
+            child_fd, identity = provision_empty_child(
+                parent_fd, parent_identity=ownership.parent_identity,
+                child_name=ownership.child_name, policy=policy,
+                deadline_ns=deadline)
+            before = observe(child_fd, expected_identity=identity, deadline_ns=deadline)
+            if before.populated is not False:
+                raise ValueError("unexpected populated child")
+            limits = read_local_limits(child_fd, expected_identity=identity,
+                                       deadline_ns=deadline)
+            if not matches_local_limits(limits.rows, policy):
+                raise ValueError("local control mismatch")
+            after = observe(child_fd, expected_identity=identity, deadline_ns=deadline)
+            if (after.populated is not False
+                    or any((o.device, o.inode) != identity
+                           for o in (before, limits, after))
+                    or not slot.started_ns <= before.started_ns <= before.finished_ns
+                    <= limits.started_ns <= limits.finished_ns <= after.started_ns
+                    <= after.finished_ns < deadline):
+                raise ValueError("invalid same-domain observation sequence")
+            result = Prepared(ownership, slot, child_fd, identity, before, limits, after)
+            child_fd = None
+            return result
+        except BaseException:
+            self.lifecycle.abort()
+            raise
+        finally:
+            if child_fd is not None:
+                os.close(child_fd)
+
+
+# No slot closes here. The external trusted supervisor must retain the
+# provisioning outcome, independently verify remaining launch prerequisites,
+# and eventually bind actual work/exit/reap/cleanup evidence to the same slot.
+# A failed or interrupted attempt consumes external authorization and stops;
+# do not reconstruct this instance, fabricate evidence or adopt a leftover.
