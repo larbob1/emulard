@@ -6,16 +6,22 @@ capability_lifecycle: 2e1ffec3d9ad7b2b201c9b667fdd02304649a935
 capability_domain_observation: 85f3bf9053edae0a0e89be3d3800cba185dd900e
 capability_domain_retire: fa4bcbb429a4b69079338301240b6c2bde0a9568
 capability_capture_evidence: b29c0ac0b25b3a1b1c7ea5a4a1cf85448409e9fd
+capability_normal_probe: fa88b8433d7a4468dccf128aedfede97c3205cd5
 Module names do not establish provenance. No modules staged here.
 
 Only the normal capability probe is handled. Expected limit refusals,
 timeouts, native fixtures and failed/unknown attempts are not accepted.
 Trusted exclusive caller independently authenticates the consumed attempt,
 actual process identity and exit/reap, admission shutdown, probe oracle,
-capture provenance, effective limits and physical release. An independent
+capture provenance, effective limits and physical release. The work record
+must be independently authenticated against actual interpreter/invocation,
+program bytes, cap policy, same-attempt process and raw capture; canonical
+hashes link records, never authenticate an observation by themselves. An independent
 outer watchdog and durable cleanup owner must survive any failure here.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, asdict
+import hashlib
+import json
 import os
 import re
 import time
@@ -25,10 +31,17 @@ from capability_lifecycle import Lifecycle, Slot
 from capability_domain_observation import observe
 from capability_domain_retire import retire_empty_child
 from capability_capture_evidence import matches_expected_capture
+from capability_normal_probe import matches_normal_witness
 
 
 def _digest(value):
     return type(value) is str and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
+def _record_digest(record):
+    raw = json.dumps(record, sort_keys=True, separators=(",", ":"),
+                     ensure_ascii=True, allow_nan=False).encode("ascii")
+    return hashlib.sha256(raw).hexdigest()
 
 
 def _time(value):
@@ -54,7 +67,10 @@ class NormalWork:
     reaped_ns: int
     capture_finished_ns: int
     oracle_finished_ns: int
-    authenticated_evidence_digest: str
+    program_digest: str
+    interpreter_digest: str
+    invocation_digest: str
+    work_record_digest: str
 
 
 @dataclass(frozen=True)
@@ -76,10 +92,12 @@ class NormalCleanup:
     retry or deletion. Close ambiguity is never resolved by closing again.
     """
 
-    def __init__(self, lifecycle, prepared, *, process_identity_digest, cap):
+    def __init__(self, lifecycle, prepared, *, process_identity_digest,
+                 capture_policy_digest, cap):
         if (type(lifecycle) is not Lifecycle or type(prepared) is not Prepared
                 or type(prepared.slot) is not Slot or prepared.slot.probe != "normal"
                 or not _digest(process_identity_digest)
+                or not _digest(capture_policy_digest)
                 or type(cap) is not int or not 1 <= cap <= 65536):
             raise ValueError("invalid normal cleanup inputs")
         self._life = lifecycle
@@ -89,6 +107,8 @@ class NormalCleanup:
                                 self._slot.ordinal, prepared.ownership.child_name,
                                 prepared.child_identity, process_identity_digest)
         self._cap = cap
+        self._capture_policy_digest = capture_policy_digest
+        self._work_record_digest = None
         self._state = "awaiting_work"
         self._work_finished = None
         self._retired = None
@@ -121,7 +141,9 @@ class NormalCleanup:
                       work.capture_finished_ns, work.oracle_finished_ns)
             if (type(work.binding) is not Binding or work.binding != self._binding
                     or type(work.exit_code) is not int or work.exit_code != 0
-                    or not _digest(work.authenticated_evidence_digest)
+                    or not all(_digest(v) for v in (work.program_digest,
+                        work.interpreter_digest, work.invocation_digest,
+                        work.work_record_digest))
                     or not all(_time(v) for v in stamps)
                     or not self._prepared.after.finished_ns <= work.launch_observed_ns
                     <= work.exit_observed_ns <= work.reaped_ns
@@ -135,6 +157,24 @@ class NormalCleanup:
             if not matches_expected_capture(metadata, stdout, stderr, cap=self._cap,
                                             expected_status="complete"):
                 raise ValueError("incomplete normal capture")
+            if not matches_normal_witness(observed_program_digest=work.program_digest,
+                                          stdout=stdout, stderr=stderr,
+                                          exit_code=work.exit_code):
+                raise ValueError("missing exact normal witness")
+            # Independently authenticated work_record_digest must identify
+            # these exact inputs. Matching a digest is not authentication.
+            work_fields = asdict(work)
+            work_fields.pop("work_record_digest")
+            work_record = {
+                "kind": "normal-work-v1", "work": work_fields,
+                "ownership": asdict(self._prepared.ownership),
+                "slot": asdict(self._slot),
+                "capture_policy_digest": self._capture_policy_digest,
+                "cap": self._cap, "capture": dict(metadata),
+            }
+            if _record_digest(work_record) != work.work_record_digest:
+                raise ValueError("work record digest mismatch")
+            self._work_record_digest = work.work_record_digest
             empty = observe(self._fd, expected_identity=self._binding.child_identity,
                             deadline_ns=self._slot.work_deadline_ns)
             finished = time.monotonic_ns()
@@ -145,7 +185,7 @@ class NormalCleanup:
             self._work_finished = finished
             self._state = "work_verified"
             # The caller preserves all raw records and the authentic oracle.
-            return (work, tuple(sorted(metadata.items())), stdout, stderr, empty, finished)
+            return (work_record, work.work_record_digest, stdout, stderr, empty, finished)
         except BaseException:
             self._abort()
             raise
@@ -173,8 +213,22 @@ class NormalCleanup:
                 raise ValueError("late descriptor close")
             self._retired = retired
             self._descriptor_closed = closed
+            retirement_record = {
+                "kind": "normal-retirement-v1",
+                "binding": asdict(self._binding),
+                "work_record_digest": self._work_record_digest,
+                "parent_identity": retired.parent_identity,
+                "child_identity": retired.child_identity,
+                "child_name": retired.child_name,
+                "observation": retired.observation.metadata(),
+                "removal_started_ns": retired.removal_started_ns,
+                "removal_finished_ns": retired.removal_finished_ns,
+                "name_absent_observed_ns": retired.name_absent_observed_ns,
+                "descriptor_closed_ns": closed,
+            }
+            self._retirement_digest = _record_digest(retirement_record)
             self._state = "retired"
-            return retired, closed
+            return retired, closed, retirement_record, self._retirement_digest
         except BaseException:
             self._abort()
             raise
@@ -188,14 +242,16 @@ class NormalCleanup:
                     or type(release.binding) is not Binding
                     or release.binding != self._binding
                     or not _digest(retirement_evidence_digest)
+                    or retirement_evidence_digest != self._retirement_digest
                     or release.retirement_evidence_digest != retirement_evidence_digest
                     or not _digest(release.authenticated_evidence_digest)
                     or not _time(release.released_ns)
                     or not self._descriptor_closed <= release.released_ns <= now
                     < self._slot.cleanup_deadline_ns):
                 raise ValueError("missing or late physical release")
-            # Both digests are trusted external records, not self-authenticating.
-            self._retirement_digest = retirement_evidence_digest
+            # The local retirement digest binds the actual recorded removal
+            # and descriptor close. The physical-release evidence is still
+            # independently authenticated and must reference that digest.
             self._life.close_slot(self._slot, domain_identity=self._binding.child_name,
                                   probe_accepted=True, cleanup_verified=True,
                                   work_finished_ns=self._work_finished,
