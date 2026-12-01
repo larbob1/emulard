@@ -252,7 +252,13 @@ class LifecycleClosure:
                               <= e.creation_returned_ns
                               for s in (e.process_slot, e.thread_slot)),
                       "unbound acquisition chronology")
+        for slot, h in handles.items():
+            if self._roster[slot].role in (Role.JOB_CREATE_LEASE, Role.CAPTURE_READ,
+                    Role.COMPLETION, Role.WATCHDOG_CONTROL):
+                self._require(h.acquired_ns < e.creation_started_ns,
+                              "missing precreation resource")
         seen_streams = set()
+        lineage_times = {}
         for link in lineage:
             self._require(type(link) is StandardLineage and self._attempt_ok(link.attempt)
                           and type(link.stream) is Stream and link.stream not in seen_streams
@@ -276,6 +282,7 @@ class LifecycleClosure:
                           and e.creation_returned_ns <= link.observed_ns < e.resume_authorized_ns,
                           "unproved standard lineage")
             seen_streams.add(link.stream)
+            lineage_times[link.parent_slot] = link.observed_ns
 
         close_by_slot = {}
         for record in closes:
@@ -306,7 +313,8 @@ class LifecycleClosure:
                 # the time the child actually closed its own handle.
                 lower = e.direct_exit_observed_ns
             elif role in (Role.JOB_CREATE_LEASE, Role.CHILD_STD_PARENT_COPY):
-                lower = e.creation_returned_ns
+                lower = (lineage_times[record.slot] if role is Role.CHILD_STD_PARENT_COPY
+                         else e.creation_returned_ns)
                 self._require(record.closed_observed_ns < e.resume_authorized_ns,
                               "temporary creation handle retained into execution")
             elif role is Role.WATCHDOG_CONTROL:
@@ -321,6 +329,9 @@ class LifecycleClosure:
             if role in (Role.JOB_CREATE_LEASE, Role.DIRECT_PROCESS):
                 self._require(record.closed_observed_ns < job_close.disposition_started_ns,
                               "job control closed before lease/process retirement")
+            elif role is Role.WATCHDOG_CONTROL:
+                self._require(job_close.closed_observed_ns <= record.external_refs_retired_ns,
+                              "watchdog control retired before job closure")
         # Do not equate closed handle inventory with external physical release,
         # raw capture correctness, durable authorization, or native success.
         self._sealed = True
