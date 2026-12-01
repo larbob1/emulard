@@ -1,0 +1,157 @@
+"""D35 inert single-use reservation transaction proposal.
+
+Requires an independently administered controller, not a candidate runner.
+No entry point, database creation, network service, token authentication,
+owner approval issuance, execution or configuration is implemented here.
+Future deployment must separately review exact schema creation, controller
+identity, authenticated approval ingestion, worker identity, trust boundary,
+durability, anti-rollback, backup/recovery and access policy.
+
+References:
+https://www.sqlite.org/lang_transaction.html
+https://www.sqlite.org/atomiccommit.html
+https://www.sqlite.org/pragma.html#pragma_synchronous
+https://docs.github.com/en/actions/reference/security/oidc
+"""
+from dataclasses import asdict, dataclass
+import hashlib
+import json
+import re
+import sqlite3
+import time
+
+
+# Reference schema ONLY. No initialization in this module. A separate
+# trusted provisioning process must verify the actual schema and database.
+SCHEMA = """
+CREATE TABLE reservations (
+    approval_id TEXT PRIMARY KEY NOT NULL,
+    approval_digest TEXT UNIQUE NOT NULL,
+    scope_digest TEXT NOT NULL,
+    scope_bytes BLOB NOT NULL,
+    expires_unix INTEGER NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('approved','consumed','revoked')),
+    consumed_unix INTEGER,
+    CHECK((state = 'consumed' AND consumed_unix IS NOT NULL)
+       OR (state != 'consumed' AND consumed_unix IS NULL))
+) STRICT;
+"""
+
+
+@dataclass(frozen=True)
+class Scope:
+    repository_id: int
+    owner_id: int
+    pr: int
+    head: str
+    base: str
+    merge: str
+    merge_tree: str
+    workflow_blob: str
+    supervisor_digest: str
+    validator_digest: str
+    policy_digest: str
+    image_digest: str
+    run_id: int
+    job_id: int
+    attempt: int
+    stage: str
+
+
+@dataclass(frozen=True)
+class Consumption:
+    approval_id: str
+    approval_digest: str
+    scope_digest: str
+    consumed_unix: int
+
+
+def _hex(value, width):
+    return type(value) is str and re.fullmatch(
+        r"[0-9a-f]{%d}" % width, value) is not None
+
+
+def _positive(value):
+    return type(value) is int and 0 < value < (1 << 63)
+
+
+def scope_bytes(scope):
+    if type(scope) is not Scope:
+        raise ValueError("invalid scope type")
+    if not all(_positive(v) for v in (scope.repository_id, scope.owner_id,
+                                      scope.pr, scope.run_id, scope.job_id)):
+        raise ValueError("invalid identity")
+    if type(scope.attempt) is not int or scope.attempt != 1:
+        raise ValueError("not first attempt")
+    if type(scope.stage) is not str or scope.stage != "capability-only":
+        raise ValueError("wrong stage")
+    if not all(_hex(v, 40) for v in (scope.head, scope.base, scope.merge,
+                                   scope.merge_tree, scope.workflow_blob)):
+        raise ValueError("invalid revision")
+    if not all(_hex(v, 64) for v in (scope.supervisor_digest,
+                                   scope.validator_digest, scope.policy_digest,
+                                   scope.image_digest)):
+        raise ValueError("invalid artifact identity")
+    return json.dumps(asdict(scope), sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=True, allow_nan=False).encode("ascii")
+
+
+def consume(connection, *, approval_id, approval_digest, actual_scope):
+    """Consume exactly one already-approved record, before any worker activity.
+
+    Trusted external caller must authenticate owner approval and actual
+    workflow/job/attempt plus resolved revisions and content digests.
+    Worker cannot access this database, its connection or approval ingestion.
+    A caller-provided identifier or digest is not authentication.
+
+    Connection must be exclusive to this operation, on the independently
+    provisioned durable local database, with verified schema, SQLite version,
+    filesystem and no restore/replacement/delete path accessible to workers.
+    Controller must independently check database identity and prevent stale
+    restoration or rollback of consumed state. SQLite alone cannot do that.
+
+    Any exception, lost response or uncertain commit means deny execution.
+    Never retry an ambiguous attempt or return a grant for an existing
+    consumed row. The outer controller must preserve failed dispositions.
+    """
+    if type(connection) is not sqlite3.Connection or connection.in_transaction:
+        raise ValueError("requires dedicated idle connection")
+    if not _hex(approval_id, 64) or not _hex(approval_digest, 64):
+        raise ValueError("invalid approval identity")
+    raw = scope_bytes(actual_scope)
+    digest = hashlib.sha256(raw).hexdigest()
+
+    # Require the separately established durability configuration; do not
+    # silently set weaker mode, attach another database, or create a store.
+    journal = connection.execute("PRAGMA main.journal_mode").fetchone()
+    sync = connection.execute("PRAGMA main.synchronous").fetchone()
+    if journal != ("delete",) or sync != (3,):
+        raise ValueError("requires verified DELETE journal and EXTRA sync")
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        now = int(time.time())
+        if not _positive(now):
+            raise ValueError("unavailable trusted wall clock")
+        # Atomic compare-and-consume; exact original bytes as well as digest.
+        result = connection.execute(
+            "UPDATE reservations SET state='consumed', consumed_unix=? "
+            "WHERE approval_id=? AND approval_digest=? AND scope_digest=? "
+            "AND scope_bytes=? AND state='approved' AND expires_unix>? "
+            "AND consumed_unix IS NULL",
+            (now, approval_id, approval_digest, digest, raw, now))
+        if result.rowcount != 1:
+            raise ValueError("reservation unavailable")
+        connection.execute("COMMIT")
+    except BaseException:
+        if connection.in_transaction:
+            connection.execute("ROLLBACK")
+        raise
+    # The controller must retain durable disposition and independently
+    # recheck expiry and actual run identity at the launch boundary.
+    # A successful return is only consumption, not permission to launch.
+    return Consumption(approval_id, approval_digest, digest, now)
+
+
+# No retry, resurrection, release, deletion, issuance or actual launch.
+# No automatic activation. Authentication, durable failure disposition and
+# independent watchdog remain required. No migration of old rev2 receipts.
