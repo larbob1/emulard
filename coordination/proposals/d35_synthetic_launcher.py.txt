@@ -1,18 +1,20 @@
 """Inert proposed ordinary synthetic unit-test launcher; no entry point.
 
 Not authorized to run. Original harness requires an independent hard cutoff.
-This alternative requires explicit owner adoption of the narrower scope AND
-separate one-time execution approval after independent exact review.
-Only trusted, fixed sources in a network-disabled assistant sandbox; not an
-execution domain for candidate/untrusted code or a D35 capability test.
-Observed deadlines and direct child termination are not hard containment.
+Explicit narrower-scope adoption and separate one-time launch approval after
+independent exact review are mandatory. Trusted fixed sources only, in a
+network-disabled assistant sandbox. Not a candidate execution domain, hard
+containment, D35 capability probe or native test.
 """
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import selectors
 import shutil
+import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -23,12 +25,36 @@ HARNESS = "ed94cf47d8362ab69453599b98387ab23f954218"
 CAP = 1048576
 TOTAL_NS = 30_000_000_000
 RESERVE_NS = 5_000_000_000
-BOOT = (
-    "import sys,time\n"
-    "sys.path.insert(0,sys.argv[1])\n"
-    "import d35_reservation_synthetic_harness as h\n"
-    "h.run(sys.argv[1],deadline_ns=int(sys.argv[2]))\n"
-)
+BOOT = """import hashlib,os,sqlite3,sys,time
+from pathlib import Path
+root,deadline,exe_hash,boot,ns_dev,ns_ino,clock_impl=sys.argv[1:]
+deadline=int(deadline)
+def check():
+    if time.monotonic_ns() >= deadline:
+        raise TimeoutError("child preflight deadline")
+check()
+if sys.version_info[:3] != (3,13,5) or sqlite3.sqlite_version != "3.46.1":
+    raise ValueError("child interpreter/library version")
+ns=os.stat("/proc/self/ns/time")
+if (Path("/proc/sys/kernel/random/boot_id").read_text().strip()!=boot
+    or (ns.st_dev,ns.st_ino)!=(int(ns_dev),int(ns_ino))
+    or time.get_clock_info("monotonic").implementation!=clock_impl):
+    raise ValueError("child clock domain")
+digest=hashlib.sha256()
+with open(sys.executable,"rb") as f:
+    while True:
+        check()
+        block=f.read(65536)
+        if not block:
+            break
+        digest.update(block)
+if digest.hexdigest()!=exe_hash:
+    raise ValueError("child interpreter digest")
+check()
+sys.path.insert(0,root)
+import d35_reservation_synthetic_harness as h
+h.run(root,deadline_ns=deadline)
+"""
 
 
 def _before(deadline):
@@ -45,13 +71,42 @@ def _verify(raw, pin):
         raise ValueError("source identity")
 
 
-def _capture(child, deadline):
-    streams = {child.stdout: bytearray(), child.stderr: bytearray()}
+def _identity(p):
+    s = p.lstat()
+    if (not stat.S_ISDIR(s.st_mode) or s.st_uid != os.geteuid()
+            or stat.S_IMODE(s.st_mode) != 0o700):
+        raise ValueError("not an owned private directory")
+    return s.st_dev, s.st_ino
+
+
+def _clock():
+    boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    ns = os.stat("/proc/self/ns/time")
+    info = time.get_clock_info("monotonic")
+    if not re.fullmatch(r"[0-9a-f-]{36}", boot) or not info.monotonic or info.adjustable:
+        raise ValueError("clock unavailable")
+    return boot, str(ns.st_dev), str(ns.st_ino), info.implementation
+
+
+def _exe_digest(path, deadline):
+    digest = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            _before(deadline)
+            block = f.read(65536)
+            if not block:
+                break
+            digest.update(block)
+    _before(deadline)
+    return digest.hexdigest()
+
+
+def _capture(child, deadline, raw, eof):
     total = 0
     with selectors.DefaultSelector() as sel:
-        for stream in streams:
+        for name, stream in (("stdout", child.stdout), ("stderr", child.stderr)):
             os.set_blocking(stream.fileno(), False)
-            sel.register(stream, selectors.EVENT_READ)
+            sel.register(stream, selectors.EVENT_READ, name)
         while sel.get_map():
             _before(deadline)
             remaining = (deadline - time.monotonic_ns()) / 1e9
@@ -60,18 +115,19 @@ def _capture(child, deadline):
             for key, _ in sel.select(min(remaining, 0.1)):
                 _before(deadline)
                 try:
-                    raw = os.read(key.fileobj.fileno(), min(8192, CAP-total+1))
+                    block = os.read(key.fileobj.fileno(), min(8192, CAP-total+1))
                 except BlockingIOError:
                     continue
-                if not raw:
+                if not block:
+                    eof[key.data] = True
                     sel.unregister(key.fileobj)
-                elif len(raw) > CAP-total:
-                    raise ValueError("combined output exceeds cap")
                 else:
-                    streams[key.fileobj].extend(raw)
-                    total += len(raw)
+                    keep = min(len(block), CAP-total)
+                    raw[key.data].extend(block[:keep])
+                    total += keep
+                    if keep != len(block):
+                        raise ValueError("combined output exceeds cap")
     _before(deadline)
-    return bytes(streams[child.stdout]), bytes(streams[child.stderr])
 
 
 def _reject_duplicate(pairs):
@@ -102,86 +158,171 @@ def _markers(out, err):
     return rows
 
 
-def run_once(store_bytes, harness_bytes):
-    """Future reviewed call only; outer owner must authenticate approval.
+def _error(exc):
+    return {"type":type(exc).__name__, "detail":str(exc)[:512]}
 
-    Must be invoked once in a verified disposable Linux assistant tool
-    environment with networking disabled, trusted exact interpreter, shared
-    boot/monotonic clock domain, and no external writer to the fresh root.
-    Caller must independently verify these prerequisites before invoking.
-    This function is not an approval/issuance or sandbox mechanism.
+
+def run_once(store_bytes, harness_bytes, *, private_base, interpreter_sha256):
+    """Future one-time trusted outer invocation only.
+
+    OUTER CONTRACT (must be separately reviewed and authorized):
+    - Authenticate exact owner scope/one-time execution approval, launcher,
+      source bytes, interpreter and actual environment before invoking.
+    - Supply an explicitly selected, verified private absolute temp base
+      with no outside writers, same boot/time namespace, trusted stdlib
+      and network-disabled disposable Linux tool. No credentials or setup.
+    - Call exactly once; preserve the returned structured result AND raw
+      byte streams in the trusted result, not just hashes/parsed markers.
+      Independently check direct exit, quarantine/cleanup and tool outcome.
+    - If the call is interrupted or the result is absent, mark unknown,
+      retain the owned root if known and never retry; no pass on inference.
+      This function does not enforce authorization or platform containment.
     """
     start = time.monotonic_ns()
     total_end = start + TOTAL_NS
     work_end = total_end - RESERVE_NS
-    if sys.platform != "linux" or sys.version_info[:3] != (3,13,5):
-        raise ValueError("unexpected parent environment")
-    _verify(store_bytes, STORE)
-    _verify(harness_bytes, HARNESS)
-    _before(work_end)
-    root = Path(tempfile.mkdtemp(prefix="d35-unit-"))
+    root = None
+    root_id = None
     child = None
-    result = None
+    creation = "not_attempted"
+    child_disposition = "not_attempted"
+    cleanup = "not_needed"
+    exit_code = None
+    primary = None
+    cleanup_errors = []
+    raw = {"stdout":bytearray(), "stderr":bytearray()}
+    eof = {"stdout":False, "stderr":False}
+    rows = None
+    work_complete = False
+    clock = None
+    interpreter = None
+    evidence = None
     try:
+        if (sys.platform != "linux" or sys.version_info[:3] != (3,13,5)
+                or sqlite3.sqlite_version != "3.46.1"):
+            raise ValueError("unexpected parent environment")
+        if (type(interpreter_sha256) is not str
+                or not re.fullmatch(r"[0-9a-f]{64}", interpreter_sha256)):
+            raise ValueError("missing approved interpreter identity")
+        _verify(store_bytes, STORE)
+        _verify(harness_bytes, HARNESS)
+        base = Path(private_base)
+        if not base.is_absolute() or base.resolve(strict=True) != base:
+            raise ValueError("temp base must be canonical absolute path")
+        base_id = _identity(base)
+        clock = _clock()
+        exe = Path(sys.executable).resolve(strict=True)
+        interpreter = _exe_digest(exe, work_end)
+        if interpreter != interpreter_sha256:
+            raise ValueError("parent interpreter digest")
+        _before(work_end)
+        root = Path(tempfile.mkdtemp(prefix="d35-unit-", dir=base))
+        cleanup = "pending"
+        root_id = _identity(root)
+        if _identity(base) != base_id:
+            raise ValueError("base identity changed")
         paths = {
-            "d35_reservation_store.py":store_bytes,
-            "d35_reservation_synthetic_harness.py":harness_bytes,
+            "d35_reservation_store.py":(store_bytes,STORE),
+            "d35_reservation_synthetic_harness.py":(harness_bytes,HARNESS),
         }
-        for name, raw in paths.items():
+        for name, (source, pin) in paths.items():
             p = root/name
             with p.open("xb") as f:
-                if f.write(raw) != len(raw):
+                if f.write(source) != len(source):
                     raise OSError("short source write")
-            _verify(p.read_bytes(), STORE if name.startswith("d35_reservation_store") else HARNESS)
+            _verify(p.read_bytes(), pin)
         _before(work_end)
-        # Fixed command; no shell, arbitrary arguments, inherited environment
-        # or interpreter startup site hooks. Root is exclusively owned.
+        if _identity(root) != root_id or _identity(base) != base_id or _clock() != clock:
+            raise ValueError("prelaunch identity changed")
+        # Mark uncertainty BEFORE attempting creation. Do not infer that
+        # a raised Popen or interrupted assignment proves noncreation.
+        creation = "uncertain"
+        child_disposition = "unknown"
         child = subprocess.Popen(
-            [sys.executable, "-I", "-B", "-S", "-c", BOOT,
-             str(root), str(work_end)], cwd=root,
+            [str(exe), "-I", "-B", "-S", "-c", BOOT, str(root),
+             str(work_end), interpreter, *clock], cwd=root,
             env={"LANG":"C.UTF-8", "LC_ALL":"C.UTF-8", "TMPDIR":str(root)},
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, close_fds=True)
-        out, err = _capture(child, work_end)
+        creation = "owned"
+        child_disposition = "live_or_unknown"
+        _capture(child, work_end, raw, eof)
         _before(work_end)
-        status = child.wait(timeout=max(0, (work_end-time.monotonic_ns())/1e9))
+        exit_code = child.wait(timeout=max(0, (work_end-time.monotonic_ns())/1e9))
+        child_disposition = "reaped"
         _before(work_end)
-        if status != 0:
-            raise ValueError("nonzero child exit")
-        rows = _markers(out, err)
-        _before(work_end)
-        # Only the two staged source files may remain after harness exit.
+        if exit_code != 0 or not all(eof.values()):
+            raise ValueError("nonzero exit or incomplete capture")
+        rows = _markers(bytes(raw["stdout"]), bytes(raw["stderr"]))
+        if _identity(root) != root_id or _identity(base) != base_id:
+            raise ValueError("postwork identity changed")
         if set(p.name for p in root.iterdir()) != set(paths):
             raise ValueError("unexpected temporary residue")
-        result = {"rows":rows, "exit_code":status,
-                  "stdout_sha256":hashlib.sha256(out).hexdigest(),
-                  "stderr_sha256":hashlib.sha256(err).hexdigest(),
-                  "stdout_bytes":len(out), "stderr_bytes":len(err)}
+        for name, (_, pin) in paths.items():
+            _verify((root/name).read_bytes(), pin)
+        evidence = {name: {"length":len(value), "sha256":hashlib.sha256(value).hexdigest()}
+                    for name, value in raw.items()}
+        _before(work_end)  # Accounting is work, never borrow cleanup reserve.
+        work_complete = True
+    except BaseException as exc:
+        primary = _error(exc)
     finally:
-        # Never start another child. Kill only our owned direct child if
-        # still alive; not a descendant/process-tree containment operation.
-        # On unconfirmed exit, do not remove its working directory.
+        # Separate cleanup observations from primary failure. A Popen
+        # exception with no known child is quarantined, never assumed safe.
         if child is not None:
-            if child.poll() is None:
-                child.kill()
-                child.wait(timeout=max(0, (total_end-time.monotonic_ns())/1e9))
+            try:
+                exit_code = child.poll()
+                if exit_code is None:
+                    child.kill()
+                    exit_code = child.wait(timeout=max(0, (total_end-time.monotonic_ns())/1e9))
+                child_disposition = "reaped"
+            except BaseException as exc:
+                child_disposition = "unknown"
+                cleanup_errors.append(_error(exc))
             for stream in (child.stdout, child.stderr):
-                stream.close()
-        _before(total_end)
-        shutil.rmtree(root)
-        if root.exists():
-            raise ValueError("temporary cleanup unverified")
-        _before(total_end)
-    if result is None:
-        raise ValueError("no complete result")
-    result["elapsed_ns"] = time.monotonic_ns()-start
-    result["temporary_root_absent"] = True
-    _before(total_end)
-    return result
+                try:
+                    if stream is not None:
+                        stream.close()
+                except BaseException as exc:
+                    cleanup_errors.append(_error(exc))
+        if root is not None:
+            cleanup = "quarantined"
+            try:
+                if (creation == "not_attempted" or child_disposition == "reaped") and not cleanup_errors:
+                    _before(total_end)
+                    if root_id is None or _identity(root) != root_id or _identity(base) != base_id:
+                        raise ValueError("cleanup identity unverified")
+                    shutil.rmtree(root)
+                    try:
+                        root.lstat()
+                    except FileNotFoundError:
+                        cleanup = "namespace_absent"
+                    else:
+                        raise ValueError("root still present")
+                    _before(total_end)
+            except BaseException as exc:
+                cleanup_errors.append(_error(exc))
+    # Partial capture is retained, explicitly not a complete witness.
+    out = {name:bytes(value) for name, value in raw.items()}
+    if evidence is None:
+        evidence = {name:{"length":len(value), "sha256":hashlib.sha256(value).hexdigest()}
+                    for name, value in out.items()}
+    elapsed_ns = time.monotonic_ns()-start
+    accepted = (primary is None and not cleanup_errors and work_complete
+                and creation == "owned" and child_disposition == "reaped"
+                and exit_code == 0 and cleanup == "namespace_absent"
+                and all(eof.values()) and elapsed_ns < TOTAL_NS)
+    return {"accepted":accepted, "primary_failure":primary,
+            "cleanup_errors":cleanup_errors, "creation":creation,
+            "child_disposition":child_disposition,"exit_code":exit_code,
+            "cleanup":cleanup,"root":str(root) if root is not None else None,
+            "root_identity":root_id,"clock":clock,"interpreter_sha256":interpreter,
+            "work_complete":work_complete,"elapsed_ns":elapsed_ns,
+            "rows":rows,"eof":eof,"stream_evidence":evidence,"raw":out}
 
 
-# No automatic entry point, no actual launch or test performed.
-# Caller must preserve failed/unknown outcome and prohibit retry.
-# Parent cancellation, blocked syscalls, unknown child or cleanup invalidate
-# the run; observed absence is not physical storage release or anti-rollback.
-# No production controller, native validation or gameplay credit.
+# No automatic entry point. Only direct child management, no hard process-tree
+# or physical allocation bound. Logical raw cap not a Python heap bound.
+# Tool cancellation, unconfirmed creation/exit/cleanup or late disposition
+# invalidates attempt; no retry. Namespace absence is not physical release.
+# No execution, controller deployment or native/gameplay credit.
