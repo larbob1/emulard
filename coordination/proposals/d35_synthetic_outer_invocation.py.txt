@@ -55,7 +55,55 @@ def _pairs(items):
     return result
 
 
-def _check_receipt(receipt):
+def _strict_equal(a,b):
+    if type(a) is not type(b):
+        return False
+    if type(a) is dict:
+        return a.keys() == b.keys() and all(_strict_equal(a[k],b[k]) for k in a)
+    if type(a) in (list,tuple):
+        return len(a) == len(b) and all(_strict_equal(x,y) for x,y in zip(a,b))
+    return a == b
+
+
+def _hex(value,width):
+    return type(value) is str and re.fullmatch(r"[0-9a-f]{%d}" % width,value) is not None
+
+
+def _clock():
+    boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    ns = os.stat("/proc/self/ns/time")
+    info = time.get_clock_info("monotonic")
+    if not re.fullmatch(r"[0-9a-f-]{36}",boot) or not info.monotonic or info.adjustable:
+        raise ValueError("unavailable clock")
+    return boot,str(ns.st_dev),str(ns.st_ino),info.implementation
+
+
+def _clean_disposition(receipt,base,clock):
+    # Conservative: even an empty base cannot establish retirement alone.
+    if type(receipt) is not dict or not _strict_equal(receipt.get("clock"),clock):
+        return False
+    if (receipt.get("creation") != "owned"
+            or receipt.get("child_disposition") != "reaped"
+            or type(receipt.get("exit_code")) is not int
+            or receipt.get("cleanup") != "namespace_absent"
+            or not _strict_equal(receipt.get("cleanup_errors"),[])):
+        return False
+    root = receipt.get("root")
+    rid = receipt.get("root_identity")
+    if (type(root) is not str or type(rid) is not tuple or len(rid) != 2
+            or any(type(v) is not int or v <= 0 for v in rid)):
+        return False
+    p = Path(root)
+    if p.parent != base or str(p) != root or not p.name.startswith("d35-unit-"):
+        return False
+    try:
+        p.lstat()
+    except FileNotFoundError:
+        return True
+    return False
+
+
+def _check_receipt(receipt,base,clock):
     if type(receipt) is not dict:
         raise ValueError("missing launcher receipt")
     raw = receipt.get("raw")
@@ -67,13 +115,17 @@ def _check_receipt(receipt):
     expected = {name:{"length":len(value),
                       "sha256":hashlib.sha256(value).hexdigest()}
                 for name,value in raw.items()}
-    if evidence != expected:
+    if not _strict_equal(evidence,expected):
         raise ValueError("stream evidence mismatch")
     # Keep failed and partial receipts as evidence, never a success.
-    if receipt.get("accepted") is not True:
+    if type(receipt.get("accepted")) is not bool:
+        raise ValueError("untyped acceptance flag")
+    if receipt["accepted"] is not True:
         return False
+    if not _clean_disposition(receipt,base,clock):
+        raise ValueError("unverified positive root/clock disposition")
     if (receipt.get("primary_failure") is not None
-            or receipt.get("cleanup_errors") != []
+            or not _strict_equal(receipt.get("cleanup_errors"),[])
             or receipt.get("creation") != "owned"
             or receipt.get("child_disposition") != "reaped"
             or type(receipt.get("exit_code")) is not int
@@ -82,7 +134,7 @@ def _check_receipt(receipt):
             or receipt.get("work_complete") is not True
             or type(receipt.get("elapsed_ns")) is not int
             or not 0 < receipt["elapsed_ns"] < TOTAL_NS
-            or receipt.get("eof") != {"stdout":True,"stderr":True}):
+            or not _strict_equal(receipt.get("eof"),{"stdout":True,"stderr":True})):
         raise ValueError("incomplete launcher disposition")
     out = raw["stdout"]
     if raw["stderr"] or not out.endswith(b"\n"):
@@ -91,7 +143,7 @@ def _check_receipt(receipt):
     if len(lines) != 14:
         raise ValueError("marker count")
     rows = [json.loads(line, object_pairs_hook=_pairs) for line in lines]
-    if rows[0] != {"python":"3.13.5","sqlite":"3.46.1","blob":STORE}:
+    if not _strict_equal(rows[0],{"python":"3.13.5","sqlite":"3.46.1","blob":STORE}):
         raise ValueError("version or source")
     for n,row in enumerate(rows[1:13],1):
         if (type(row) is not dict or type(row.get("case")) is not int
@@ -99,13 +151,14 @@ def _check_receipt(receipt):
             raise ValueError("case witness")
     if (type(rows[13]) is not dict or type(rows[13].get("cases")) is not int
             or rows[13] != {"cases":12,"result":"complete"}
-            or rows != receipt.get("rows")):
+            or not _strict_equal(rows,receipt.get("rows"))):
         raise ValueError("final witness")
     return True
 
 
 def invoke_once(store_bytes, harness_bytes, launcher_bytes, *,
-                private_base, interpreter_sha256):
+                private_base, interpreter_sha256, attempt_id, approval_digest,
+                scope_digest, wrapper_blob, external_start_ns, expected_clock):
     """Exact proposed single call, after separate scope and execution approval.
 
     Trusted outer tool must first authenticate this wrapper, the source
@@ -115,13 +168,22 @@ def invoke_once(store_bytes, harness_bytes, launcher_bytes, *,
     credentials, and retain a durable no-retry attempt disposition.
     Do not execute or import the harness in the outer interpreter.
 
+    Before approved preparation begins, the trusted caller records a unique
+    immutable attempt_id, authenticated owner approval_digest, exact reviewed
+    scope_digest, all four blob identities and approved interpreter digest,
+    actual clock domain and external_start_ns. It supplies these values from
+    that record, not from an untrusted result. The wrapper echoes the binding;
+    equality is not authentication. Caller verifies the actual wrapper bytes.
     Caller must preserve actual raw receipt bytes privately, independently
-    observe tool completion and receipt arrival inside the approved
-    observed deadline, and verify final inventory. Absent/cancelled/late
-    receipt is unknown, never repeat. No platform hard enforcement claim.
+    observe tool completion and receipt arrival inside external_start_ns +
+    TOTAL_NS, compare binding and clock, and independently inventory the
+    exclusive base before/after even if no wrapper result arrives. If late,
+    absent, cancelled, mismatched or otherwise uncertain, record UNKNOWN
+    regardless of wrapper outcome and never repeat. A wrapper ACCEPTED is
+    intermediate until that independent observation. No hard enforcement.
     """
     start = time.monotonic_ns()
-    end = start + TOTAL_NS
+    end = start  # fail closed before trusted external origin is verified
     base = None
     before = None
     after = None
@@ -130,10 +192,27 @@ def invoke_once(store_bytes, harness_bytes, launcher_bytes, *,
     failure = None
     inventory_failure = None
     verified = False
+    clean = False
+    binding = None
+    clock = None
     try:
-        if (type(interpreter_sha256) is not str
-                or re.fullmatch(r"[0-9a-f]{64}", interpreter_sha256) is None):
-            raise ValueError("missing interpreter pin")
+        if (not all(_hex(v,64) for v in (interpreter_sha256,attempt_id,
+                                        approval_digest,scope_digest))
+                or not _hex(wrapper_blob,40)):
+            raise ValueError("missing exact attempt binding")
+        clock = _clock()
+        if not _strict_equal(expected_clock,clock):
+            raise ValueError("unverified external clock")
+        if (type(external_start_ns) is not int
+                or not 0 < external_start_ns <= start
+                or start >= external_start_ns + TOTAL_NS):
+            raise TimeoutError("invalid or expired external observation origin")
+        end = external_start_ns + TOTAL_NS
+        binding = {"attempt_id":attempt_id,"approval_digest":approval_digest,
+                   "scope_digest":scope_digest,"wrapper_blob":wrapper_blob,
+                   "store_blob":STORE,"harness_blob":HARNESS,"launcher_blob":LAUNCHER,
+                   "interpreter_sha256":interpreter_sha256,
+                   "external_start_ns":external_start_ns,"clock":clock}
         base = Path(private_base)
         if not base.is_absolute() or base.resolve(strict=True) != base:
             raise ValueError("noncanonical base")
@@ -163,9 +242,10 @@ def invoke_once(store_bytes, harness_bytes, launcher_bytes, *,
         # precedence for acceptance, but does not interrupt blocked calls.
         if time.monotonic_ns() >= end:
             raise TimeoutError("late outer receipt")
-        verified = _check_receipt(receipt)
-        if receipt.get("interpreter_sha256") != interpreter_sha256:
+        verified = _check_receipt(receipt,base,clock)
+        if not _strict_equal(receipt.get("interpreter_sha256"),interpreter_sha256):
             raise ValueError("interpreter receipt mismatch")
+        clean = _clean_disposition(receipt,base,clock)
     except BaseException as exc:
         failure = {"type":type(exc).__name__,"detail":str(exc)[:512]}
     finally:
@@ -178,14 +258,23 @@ def invoke_once(store_bytes, harness_bytes, launcher_bytes, *,
             except BaseException as exc:
                 inventory_failure = {"type":type(exc).__name__,
                                      "detail":str(exc)[:512]}
-    elapsed = time.monotonic_ns()-start
-    accepted = (invocation == "returned" and failure is None
-                and inventory_failure is None and verified
-                and before is not None and before[1] == ()
-                and after == before and 0 < elapsed < TOTAL_NS)
-    return {"accepted":accepted,"invocation":invocation,
+    finished = time.monotonic_ns()
+    timely = binding is not None and start <= finished < end
+    inventory_ok = (inventory_failure is None and before is not None
+                    and before[1] == () and _strict_equal(after,before))
+    # Unknown dominates any apparent rejection or success. Only positively
+    # confirmed no-launch or reaped/clean disposition can be non-unknown.
+    outcome = "UNKNOWN"
+    if timely and inventory_ok:
+        if invocation == "not_attempted":
+            outcome = "NOT_LAUNCHED"
+        elif invocation == "returned" and failure is None and clean:
+            outcome = "ACCEPTED" if verified else "OBSERVED_REJECTION"
+    return {"accepted":outcome == "ACCEPTED","outcome":outcome,
+            "invocation":invocation,"binding":binding,
             "failure":failure,"inventory_failure":inventory_failure,
-            "before":before,"after":after,"observed_elapsed_ns":elapsed,
+            "before":before,"after":after,"observed_finished_ns":finished,
+            "observed_elapsed_ns":finished-start,
             "receipt":receipt,"retry_permitted":False}
 
 
