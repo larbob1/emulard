@@ -45,12 +45,15 @@ def reject(call, kind, message=None):
 
 
 def connect(path, *, autocommit=True):
-    c = sqlite3.connect(path, autocommit=autocommit, timeout=0)
+    c = sqlite3.connect(path, autocommit=True, timeout=0)
     try:
         require(c.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",),
                 "journal configuration")
         c.execute("PRAGMA synchronous=EXTRA")
         c.execute("PRAGMA busy_timeout=0")
+        # Configure before entering the intentionally wrong transaction
+        # mode in case 9; synchronous cannot be changed inside a transaction.
+        c.autocommit = autocommit
         return c
     except BaseException:
         c.close()
@@ -111,6 +114,10 @@ def contention(path, expiry, deadline):
     # Prepare the losing independent connection before acquiring the lock;
     # avoid making configuration failure appear as actual BEGIN contention.
     with closing(connect(path)) as loser:
+        observed = []
+        # Synthetic-only trace records the attempted BEGIN, not timing or
+        # authentication. No such hook is permitted in a deployed store.
+        loser.set_trace_callback(observed.append)
         store._wall = wall
         t = threading.Thread(target=winner, name="synthetic-writer")
         try:
@@ -120,6 +127,8 @@ def contention(path, expiry, deadline):
                            sqlite3.OperationalError)
             require(error.sqlite_errorcode == sqlite3.SQLITE_BUSY,
                     "not genuine SQLITE_BUSY")
+            require(observed.count("BEGIN IMMEDIATE") == 1,
+                    "loser did not attempt exactly one BEGIN")
             require(loser.in_transaction is False, "loser transaction left open")
         finally:
             release.set()
