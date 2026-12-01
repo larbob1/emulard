@@ -17,9 +17,10 @@ import types
 
 STORE = "3156958068cd1c51b9f9b5e9acb1b2ed2d956b4f"
 HARNESS = "ed94cf47d8362ab69453599b98387ab23f954218"
-LAUNCHER = "abce78c37d933c70ffdf5c3d5ed4dc620b7b9925"
+LAUNCHER = "ac347f9e4b01050fa8465dc73af96d97793d90c1"
 CAP = 1048576
 TOTAL_NS = 30_000_000_000
+RESERVE_NS = 5_000_000_000
 
 
 def _blob(raw, expected):
@@ -71,16 +72,25 @@ def _hex(value,width):
 
 def _clock():
     boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-    ns = os.stat("/proc/self/ns/time")
     info = time.get_clock_info("monotonic")
     if not re.fullmatch(r"[0-9a-f-]{36}",boot) or not info.monotonic or info.adjustable:
         raise ValueError("unavailable clock")
-    return boot,str(ns.st_dev),str(ns.st_ino),info.implementation
+    # Same trusted parent interpreter only; no cross-process epoch claim.
+    return boot,os.getpid(),info.implementation
 
 
-def _clean_disposition(receipt,base,clock):
+def _clean_disposition(receipt,base,clock,external_start_ns):
     # Conservative: even an empty base cannot establish retirement alone.
-    if type(receipt) is not dict or not _strict_equal(receipt.get("clock"),clock):
+    if (type(receipt) is not dict or not _strict_equal(receipt.get("clock"),clock)
+            or not _strict_equal(receipt.get("parent_clock_final"),clock)
+            or receipt.get("timing_contract") != "parent-authoritative-observed-v1"
+            or not _strict_equal(receipt.get("external_start_ns"),external_start_ns)
+            or not _strict_equal(receipt.get("work_end_ns"),external_start_ns+TOTAL_NS-RESERVE_NS)
+            or not _strict_equal(receipt.get("total_end_ns"),external_start_ns+TOTAL_NS)
+            or type(receipt.get("finished_ns")) is not int
+            or not external_start_ns <= receipt["finished_ns"] < external_start_ns+TOTAL_NS
+            or type(receipt.get("child_cooperative_budget_ns")) is not int
+            or not 0 < receipt["child_cooperative_budget_ns"] <= TOTAL_NS-RESERVE_NS):
         return False
     if (receipt.get("creation") != "owned"
             or receipt.get("child_disposition") != "reaped"
@@ -103,7 +113,7 @@ def _clean_disposition(receipt,base,clock):
     return False
 
 
-def _check_receipt(receipt,base,clock):
+def _check_receipt(receipt,base,clock,external_start_ns):
     if type(receipt) is not dict:
         raise ValueError("missing launcher receipt")
     raw = receipt.get("raw")
@@ -122,7 +132,7 @@ def _check_receipt(receipt,base,clock):
         raise ValueError("untyped acceptance flag")
     if receipt["accepted"] is not True:
         return False
-    if not _clean_disposition(receipt,base,clock):
+    if not _clean_disposition(receipt,base,clock,external_start_ns):
         raise ValueError("unverified positive root/clock disposition")
     if (receipt.get("primary_failure") is not None
             or not _strict_equal(receipt.get("cleanup_errors"),[])
@@ -171,7 +181,11 @@ def invoke_once(store_bytes, harness_bytes, launcher_bytes, *,
     Before approved preparation begins, the trusted caller records a unique
     immutable attempt_id, authenticated owner approval_digest, exact reviewed
     scope_digest, all four blob identities and approved interpreter digest,
-    actual clock domain and external_start_ns. It supplies these values from
+    actual parent process-local clock witness and external_start_ns, sampled
+    in the same trusted interpreter that will invoke this function. The
+    parent cutoff is authoritative; the child local cooperative duration
+    is not evidence of epoch equivalence or an independent hard deadline.
+    It supplies these values from
     that record, not from an untrusted result. The wrapper echoes the binding;
     equality is not authentication. Caller verifies the actual wrapper bytes.
     Caller must preserve actual raw receipt bytes privately, independently
@@ -184,6 +198,7 @@ def invoke_once(store_bytes, harness_bytes, launcher_bytes, *,
     """
     start = time.monotonic_ns()
     end = start  # fail closed before trusted external origin is verified
+    work_end = start
     base = None
     before = None
     after = None
@@ -205,14 +220,17 @@ def invoke_once(store_bytes, harness_bytes, launcher_bytes, *,
             raise ValueError("unverified external clock")
         if (type(external_start_ns) is not int
                 or not 0 < external_start_ns <= start
-                or start >= external_start_ns + TOTAL_NS):
+                or start >= external_start_ns + TOTAL_NS - RESERVE_NS):
             raise TimeoutError("invalid or expired external observation origin")
         end = external_start_ns + TOTAL_NS
+        work_end = end - RESERVE_NS
         binding = {"attempt_id":attempt_id,"approval_digest":approval_digest,
                    "scope_digest":scope_digest,"wrapper_blob":wrapper_blob,
                    "store_blob":STORE,"harness_blob":HARNESS,"launcher_blob":LAUNCHER,
                    "interpreter_sha256":interpreter_sha256,
-                   "external_start_ns":external_start_ns,"clock":clock}
+                   "external_start_ns":external_start_ns,"clock":clock,
+                   "timing_contract":"parent-authoritative-observed-v1",
+                   "work_end_ns":work_end,"total_end_ns":end}
         base = Path(private_base)
         if not base.is_absolute() or base.resolve(strict=True) != base:
             raise ValueError("noncanonical base")
@@ -222,7 +240,7 @@ def invoke_once(store_bytes, harness_bytes, launcher_bytes, *,
         _blob(store_bytes,STORE)
         _blob(harness_bytes,HARNESS)
         _blob(launcher_bytes,LAUNCHER)
-        if time.monotonic_ns() >= end:
+        if time.monotonic_ns() >= work_end:
             raise TimeoutError("outer staging deadline")
         # Execute only the exact reviewed launcher module in memory.
         # It has no automatic entry point and launches the fixed child
@@ -230,22 +248,24 @@ def invoke_once(store_bytes, harness_bytes, launcher_bytes, *,
         module = types.ModuleType("d35_reviewed_launcher")
         exec(compile(launcher_bytes,"d35_reviewed_launcher.py","exec"),
              module.__dict__)
-        if time.monotonic_ns() >= end:
-            raise TimeoutError("outer import deadline")
+        if time.monotonic_ns() >= work_end or not _strict_equal(_clock(),clock):
+            raise TimeoutError("outer import deadline or clock witness")
         invocation = "uncertain"
         receipt = module.run_once(store_bytes,harness_bytes,
                                   private_base=base,
-                                  interpreter_sha256=interpreter_sha256)
+                                  interpreter_sha256=interpreter_sha256,
+                                  external_start_ns=external_start_ns,
+                                  expected_parent_clock=clock)
         invocation = "returned"
-        # The launcher uses its own nonrenewable 30s observation, which
-        # begins later than this wrapper. This earlier deadline takes
-        # precedence for acceptance, but does not interrupt blocked calls.
+        # The parent launcher shares the original cutoff and reserve.
+        # Child-local cooperative checks cannot extend it; blocked calls
+        # are not independently interrupted by these observed deadlines.
         if time.monotonic_ns() >= end:
             raise TimeoutError("late outer receipt")
-        verified = _check_receipt(receipt,base,clock)
+        verified = _check_receipt(receipt,base,clock,external_start_ns)
         if not _strict_equal(receipt.get("interpreter_sha256"),interpreter_sha256):
             raise ValueError("interpreter receipt mismatch")
-        clean = _clean_disposition(receipt,base,clock)
+        clean = _clean_disposition(receipt,base,clock,external_start_ns)
     except BaseException as exc:
         failure = {"type":type(exc).__name__,"detail":str(exc)[:512]}
     finally:
@@ -258,8 +278,15 @@ def invoke_once(store_bytes, harness_bytes, launcher_bytes, *,
             except BaseException as exc:
                 inventory_failure = {"type":type(exc).__name__,
                                      "detail":str(exc)[:512]}
+    final_clock = None
+    try:
+        final_clock = _clock()
+    except BaseException as exc:
+        if failure is None:
+            failure = {"type":type(exc).__name__,"detail":str(exc)[:512]}
     finished = time.monotonic_ns()
-    timely = binding is not None and start <= finished < end
+    timely = (binding is not None and start <= finished < end
+              and _strict_equal(final_clock,clock))
     inventory_ok = (inventory_failure is None and before is not None
                     and before[1] == () and _strict_equal(after,before))
     # Unknown dominates any apparent rejection or success. Only positively
@@ -273,7 +300,8 @@ def invoke_once(store_bytes, harness_bytes, launcher_bytes, *,
     return {"accepted":outcome == "ACCEPTED","outcome":outcome,
             "invocation":invocation,"binding":binding,
             "failure":failure,"inventory_failure":inventory_failure,
-            "before":before,"after":after,"observed_finished_ns":finished,
+            "before":before,"after":after,"parent_clock_final":final_clock,
+            "observed_finished_ns":finished,
             "observed_elapsed_ns":finished-start,
             "receipt":receipt,"retry_permitted":False}
 
