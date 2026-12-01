@@ -1,0 +1,212 @@
+"""Inert D35 normal-success cleanup composition; no entry point.
+
+Future reviewed staging must authenticate these exact module blobs:
+capability_prelaunch: 2af603c9f7b360fc0faafbf1376a5e59c0624a0b
+capability_lifecycle: 2e1ffec3d9ad7b2b201c9b667fdd02304649a935
+capability_domain_observation: 85f3bf9053edae0a0e89be3d3800cba185dd900e
+capability_domain_retire: fa4bcbb429a4b69079338301240b6c2bde0a9568
+capability_capture_evidence: b29c0ac0b25b3a1b1c7ea5a4a1cf85448409e9fd
+Module names do not establish provenance. No modules staged here.
+
+Only the normal capability probe is handled. Expected limit refusals,
+timeouts, native fixtures and failed/unknown attempts are not accepted.
+Trusted exclusive caller independently authenticates the consumed attempt,
+actual process identity and exit/reap, admission shutdown, probe oracle,
+capture provenance, effective limits and physical release. An independent
+outer watchdog and durable cleanup owner must survive any failure here.
+"""
+from dataclasses import dataclass
+import os
+import re
+import time
+
+from capability_prelaunch import Prepared
+from capability_lifecycle import Lifecycle, Slot
+from capability_domain_observation import observe
+from capability_domain_retire import retire_empty_child
+from capability_capture_evidence import matches_expected_capture
+
+
+def _digest(value):
+    return type(value) is str and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
+def _time(value):
+    return type(value) is int and 0 < value < (1 << 63)
+
+
+@dataclass(frozen=True)
+class Binding:
+    reservation_digest: str
+    ordinal: int
+    child_name: str
+    child_identity: tuple
+    process_identity_digest: str
+
+
+@dataclass(frozen=True)
+class NormalWork:
+    binding: Binding
+    exit_code: int
+    launch_observed_ns: int
+    admission_closed_ns: int
+    exit_observed_ns: int
+    reaped_ns: int
+    capture_finished_ns: int
+    oracle_finished_ns: int
+    authenticated_evidence_digest: str
+
+
+@dataclass(frozen=True)
+class PhysicalRelease:
+    binding: Binding
+    retirement_evidence_digest: str
+    released_ns: int
+    authenticated_evidence_digest: str
+
+
+class NormalCleanup:
+    """One serial normal-case disposition with explicit descriptor transfer.
+
+    Caller transfers exclusive ownership of the Prepared child descriptor
+    only on successful construction. Parent descriptor remains borrowed.
+    Independent cleanup owner must retain separate authoritative ownership
+    records. On failed retirement the child descriptor remains with this
+    object until independent cleanup takes responsibility; no automatic
+    retry or deletion. Close ambiguity is never resolved by closing again.
+    """
+
+    def __init__(self, lifecycle, prepared, *, process_identity_digest, cap):
+        if (type(lifecycle) is not Lifecycle or type(prepared) is not Prepared
+                or type(prepared.slot) is not Slot or prepared.slot.probe != "normal"
+                or not _digest(process_identity_digest)
+                or type(cap) is not int or not 1 <= cap <= 65536):
+            raise ValueError("invalid normal cleanup inputs")
+        self._life = lifecycle
+        self._prepared = prepared
+        self._slot = prepared.slot
+        self._binding = Binding(prepared.ownership.reservation_digest,
+                                self._slot.ordinal, prepared.ownership.child_name,
+                                prepared.child_identity, process_identity_digest)
+        self._cap = cap
+        self._state = "awaiting_work"
+        self._work_finished = None
+        self._retired = None
+        self._descriptor_closed = None
+        self._retirement_digest = None
+        self._check_active()
+        self._fd = prepared.child_fd
+
+    def _check_active(self):
+        # Explicit dependency on private state of the pinned Lifecycle.
+        # No mutation of private fields; review any lifecycle revision.
+        if (self._life.failed or self._life._active is not self._slot
+                or self._life._reservation_digest != self._binding.reservation_digest
+                or self._slot.domain_identity != self._binding.child_name):
+            raise ValueError("inactive or mismatched slot")
+
+    def _abort(self):
+        self._state = "failed"
+        self._life.abort()
+
+    def verify_work(self, work, metadata, stdout, stderr):
+        """Record normal completion and fresh empty observation before cutoff."""
+        try:
+            self._check_active()
+            if self._state != "awaiting_work" or type(work) is not NormalWork:
+                raise ValueError("invalid work transition")
+            now = time.monotonic_ns()
+            stamps = (work.launch_observed_ns, work.admission_closed_ns,
+                      work.exit_observed_ns, work.reaped_ns,
+                      work.capture_finished_ns, work.oracle_finished_ns)
+            if (type(work.binding) is not Binding or work.binding != self._binding
+                    or type(work.exit_code) is not int or work.exit_code != 0
+                    or not _digest(work.authenticated_evidence_digest)
+                    or not all(_time(v) for v in stamps)
+                    or not self._prepared.after.finished_ns <= work.launch_observed_ns
+                    <= work.exit_observed_ns <= work.reaped_ns
+                    <= work.oracle_finished_ns <= now
+                    or not work.launch_observed_ns <= work.admission_closed_ns
+                    <= work.oracle_finished_ns
+                    or not work.launch_observed_ns <= work.capture_finished_ns
+                    <= work.oracle_finished_ns
+                    or now >= self._slot.work_deadline_ns):
+                raise ValueError("invalid normal work evidence")
+            if not matches_expected_capture(metadata, stdout, stderr, cap=self._cap,
+                                            expected_status="complete"):
+                raise ValueError("incomplete normal capture")
+            empty = observe(self._fd, expected_identity=self._binding.child_identity,
+                            deadline_ns=self._slot.work_deadline_ns)
+            finished = time.monotonic_ns()
+            if (empty.populated is not False
+                    or not work.oracle_finished_ns <= empty.started_ns
+                    <= empty.finished_ns <= finished < self._slot.work_deadline_ns):
+                raise ValueError("late or nonempty normal domain")
+            self._work_finished = finished
+            self._state = "work_verified"
+            # The caller preserves all raw records and the authentic oracle.
+            return (work, tuple(sorted(metadata.items())), stdout, stderr, empty, finished)
+        except BaseException:
+            self._abort()
+            raise
+
+    def retire(self, parent_fd):
+        """Repeat fresh emptiness check, remove only owned child, close own fd."""
+        try:
+            self._check_active()
+            if self._state != "work_verified":
+                raise ValueError("invalid retirement transition")
+            self._state = "retiring"
+            retired = retire_empty_child(
+                parent_fd, self._fd,
+                parent_identity=self._prepared.ownership.parent_identity,
+                child_identity=self._binding.child_identity,
+                child_name=self._binding.child_name,
+                deadline_ns=self._slot.cleanup_deadline_ns)
+            if retired.observation.started_ns < self._work_finished:
+                raise ValueError("retirement observation precedes work acceptance")
+            # Detach before close; on error the outcome is unknown, never retry.
+            fd, self._fd = self._fd, None
+            os.close(fd)
+            closed = time.monotonic_ns()
+            if not retired.name_absent_observed_ns <= closed < self._slot.cleanup_deadline_ns:
+                raise ValueError("late descriptor close")
+            self._retired = retired
+            self._descriptor_closed = closed
+            self._state = "retired"
+            return retired, closed
+        except BaseException:
+            self._abort()
+            raise
+
+    def close_slot(self, release, *, retirement_evidence_digest):
+        """Only after independently authenticated physical release evidence."""
+        try:
+            self._check_active()
+            now = time.monotonic_ns()
+            if (self._state != "retired" or type(release) is not PhysicalRelease
+                    or type(release.binding) is not Binding
+                    or release.binding != self._binding
+                    or not _digest(retirement_evidence_digest)
+                    or release.retirement_evidence_digest != retirement_evidence_digest
+                    or not _digest(release.authenticated_evidence_digest)
+                    or not _time(release.released_ns)
+                    or not self._descriptor_closed <= release.released_ns <= now
+                    < self._slot.cleanup_deadline_ns):
+                raise ValueError("missing or late physical release")
+            # Both digests are trusted external records, not self-authenticating.
+            self._retirement_digest = retirement_evidence_digest
+            self._life.close_slot(self._slot, domain_identity=self._binding.child_name,
+                                  probe_accepted=True, cleanup_verified=True,
+                                  work_finished_ns=self._work_finished,
+                                  cleanup_finished_ns=release.released_ns)
+            self._state = "closed"
+            return release
+        except BaseException:
+            self._abort()
+            raise
+
+
+# No launch, stop request, expected-refusal handling or capability pass.
+# External owner handles failure even after a lost descriptor transfer or
+# interrupted removal. Do not resume, retry or invent closure evidence.
