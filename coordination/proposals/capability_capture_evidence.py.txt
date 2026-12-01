@@ -1,0 +1,81 @@
+"""Inert D35 capture-evidence check; not a probe acceptance or authorization.
+
+Reviewed capture producer: blob 0383f3bbce40fa1df66198a3bab87dde01f08b45.
+The caller independently obtains the original metadata and retained raw bytes
+from the trusted supervisor, and supplies the reviewed policy cap and expected
+capture outcome. This module cannot authenticate those inputs or prove that
+they came from a particular pipe, process, domain, run or deadline.
+
+No entry point, process launch, filesystem access, policy change or rev2
+receipt projection. Preserve the original raw fields and bytes; a true result
+is only one necessary capture predicate in a separate reviewed receipt.
+"""
+import hashlib
+
+MAX_CAP = 65536
+FIELDS = frozenset((
+    "capture_status", "stdout_bytes", "stderr_bytes",
+    "stdout_sha256", "stderr_sha256", "stdout_eof", "stderr_eof",
+    "observed_excess_bytes",
+))
+STATUSES = ("complete", "limit_rejected", "deadline", "io_error")
+
+
+def matches_expected_capture(metadata, stdout, stderr, *, cap, expected_status):
+    """Check only a complete typed capture or an expected overflow witness.
+
+    Deadline, I/O error, missing evidence and exceptions never qualify.
+    Expected overflow is not a successful producer exit or successful probe;
+    the independent supervisor must still establish authoritative timing,
+    expected termination, effective limits and verified domain cleanup.
+    Retained digests do not describe attempted or discarded output.
+    """
+    if (type(cap) is not int or not 1 <= cap <= MAX_CAP
+            or type(expected_status) is not str
+            or expected_status not in ("complete", "limit_rejected")):
+        return False
+    if (type(metadata) is not dict or set(metadata) != FIELDS
+            or type(stdout) is not bytes or type(stderr) is not bytes):
+        return False
+    total = len(stdout) + len(stderr)
+    if total > cap:
+        return False
+    status = metadata["capture_status"]
+    if type(status) is not str or status not in STATUSES or status != expected_status:
+        return False
+
+    for stream, raw in (("stdout", stdout), ("stderr", stderr)):
+        count = metadata[stream + "_bytes"]
+        digest = metadata[stream + "_sha256"]
+        eof = metadata[stream + "_eof"]
+        if (type(count) is not int or count != len(raw)
+                or type(digest) is not str or len(digest) != 64
+                or digest != hashlib.sha256(raw).hexdigest()
+                or type(eof) is not bool):
+            return False
+
+    excess = metadata["observed_excess_bytes"]
+    if type(excess) is not int:
+        return False
+    both_eof = metadata["stdout_eof"] and metadata["stderr_eof"]
+    if status == "limit_rejected":
+        # The producer reads at most cap+1 and stops on the first excess
+        # byte. A rejected prefix may end in the middle of a UTF-8 sequence.
+        # Do not decode it or pretend that both streams reached EOF.
+        return total == cap and excess == 1 and not both_eof
+
+    if not both_eof or excess != 0:
+        return False
+    try:
+        stdout.decode("utf-8", errors="strict")
+        stderr.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
+# The caller must fail closed on any raised exception or unavailable input.
+# This predicate does not validate JSON framing, marker ordering, actual
+# exit status, deadline provenance, kernel metrics, policy, reservation or
+# independent resource cleanup. Do not replace a failed observation with
+# empty bytes, strip EOF/excess, or construct a rev2 success from this result.
