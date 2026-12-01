@@ -1,0 +1,169 @@
+"""Inert D35 Linux cgroup v2 local resource-control readback.
+
+Reference: https://docs.kernel.org/admin-guide/cgroup-v2.html
+This checks observed local controller settings, not effective hierarchy
+limits, controller behavior, actual resource enforcement or authorization.
+The caller establishes an authenticated approved policy, dedicated cgroup2
+domain and stable exclusive directory ownership. No writes, creation,
+process control, arbitrary file paths, or entry point.
+"""
+from dataclasses import dataclass
+import hashlib
+import os
+import re
+import stat
+import time
+
+MAX_VALUE = (1 << 63) - 1
+MAX_BYTES = 128
+FIELDS = (
+    "memory.max", "memory.swap.max", "memory.swap.current",
+    "pids.max", "cpu.max", "cpu.max.burst",
+)
+POLICY_FIELDS = frozenset((
+    "memory_bytes", "swap_bytes", "tasks", "cpu_quota_us",
+    "cpu_period_us", "cpu_burst_us",
+))
+
+
+@dataclass(frozen=True)
+class Readback:
+    device: int
+    inode: int
+    started_ns: int
+    finished_ns: int
+    rows: tuple
+
+    def metadata(self):
+        return {
+            "device": self.device, "inode": self.inode,
+            "started_ns": self.started_ns, "finished_ns": self.finished_ns,
+            "files": tuple((name, len(raw), hashlib.sha256(raw).hexdigest())
+                           for name, raw in self.rows),
+        }
+
+
+def _number(raw):
+    if (type(raw) is not bytes
+            or re.fullmatch(rb"(0|[1-9][0-9]{0,18})", raw) is None):
+        raise ValueError("expected finite canonical integer")
+    value = int(raw)
+    if value > MAX_VALUE:
+        raise ValueError("integer out of range")
+    return value
+
+
+def _policy(policy):
+    if type(policy) is not dict or set(policy) != POLICY_FIELDS:
+        raise ValueError("unexpected policy fields")
+    if any(type(v) is not int or not 0 <= v <= MAX_VALUE
+           for v in policy.values()):
+        raise ValueError("invalid policy value")
+    if any(policy[k] == 0 for k in (
+            "memory_bytes", "tasks", "cpu_quota_us", "cpu_period_us")):
+        raise ValueError("positive finite policy required")
+    # This proposed fresh-domain profile requires no swap or CPU burst.
+    # These are reviewed input constraints, not an adopted project budget.
+    if policy["swap_bytes"] != 0 or policy["cpu_burst_us"] != 0:
+        raise ValueError("unsupported profile")
+    return dict(policy)
+
+
+def matches_local_limits(rows, policy):
+    """Reparse bounded original observations; no metadata-only acceptance."""
+    expected = _policy(policy)
+    if type(rows) is not tuple or len(rows) != len(FIELDS):
+        return False
+    parsed = {}
+    try:
+        for name, row in zip(FIELDS, rows):
+            if (type(row) is not tuple or len(row) != 2
+                    or type(row[0]) is not str or row[0] != name):
+                return False
+            raw = row[1]
+            if (type(raw) is not bytes or not 1 <= len(raw) <= MAX_BYTES
+                    or not raw.endswith(b"\n")):
+                return False
+            body = raw[:-1]
+            if name == "cpu.max":
+                parts = body.split(b" ")
+                if len(parts) != 2:
+                    return False
+                parsed[name] = tuple(_number(v) for v in parts)
+            else:
+                parsed[name] = _number(body)
+    except ValueError:
+        return False
+    return parsed == {
+        "memory.max": expected["memory_bytes"],
+        "memory.swap.max": expected["swap_bytes"],
+        "memory.swap.current": 0,
+        "pids.max": expected["tasks"],
+        "cpu.max": (expected["cpu_quota_us"], expected["cpu_period_us"]),
+        "cpu.max.burst": expected["cpu_burst_us"],
+    }
+
+
+def _identity(fd, expected):
+    if (type(fd) is not int or fd < 0 or type(expected) is not tuple
+            or len(expected) != 2 or any(type(v) is not int or v < 0
+                                         for v in expected)
+            or expected[1] == 0):
+        raise ValueError("invalid directory identity")
+    info = os.fstat(fd)
+    if not stat.S_ISDIR(info.st_mode) or (info.st_dev, info.st_ino) != expected:
+        raise ValueError("domain identity mismatch")
+
+
+def _check_deadline(deadline_ns):
+    if time.monotonic_ns() >= deadline_ns:
+        raise TimeoutError("readback deadline expired")
+
+
+def read_local_limits(directory_fd, *, expected_identity, deadline_ns):
+    """Collect fixed bounded local settings, or raise unavailable evidence.
+
+    Caller prevents concurrent changes, migration and descriptor reuse;
+    caller independently verifies cgroup2 mount and all ancestor controls.
+    Monotonic checks are observational, not a hard I/O watchdog.
+    """
+    if type(deadline_ns) is not int:
+        raise ValueError("invalid deadline")
+    started = time.monotonic_ns()
+    _check_deadline(deadline_ns)
+    _identity(directory_fd, expected_identity)
+    rows = []
+    for name in FIELDS:
+        _check_deadline(deadline_ns)
+        fd = os.open(name, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW,
+                     dir_fd=directory_fd)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_dev != expected_identity[0]:
+                raise ValueError("unexpected control file")
+            raw = bytearray()
+            while True:
+                _check_deadline(deadline_ns)
+                chunk = os.read(fd, MAX_BYTES + 1 - len(raw))
+                if not chunk:
+                    break
+                raw.extend(chunk)
+                if len(raw) > MAX_BYTES:
+                    raise ValueError("control evidence exceeds bound")
+            rows.append((name, bytes(raw)))
+        finally:
+            os.close(fd)
+        _check_deadline(deadline_ns)
+    _identity(directory_fd, expected_identity)
+    finished = time.monotonic_ns()
+    if finished >= deadline_ns:
+        raise TimeoutError("readback deadline expired")
+    return Readback(*expected_identity, started, finished, tuple(rows))
+
+
+# Missing files, unlimited values, or unsupported profiles fail closed.
+# Exact local values are necessary but do not prove hierarchy-effective
+# budgets, memory peak bounds, absence of earlier swap, CPU throttling,
+# filesystem quotas, exclusive membership or resource release. Bracketed
+# timestamps are not atomic snapshots; caller must prevent control changes.
+# Never normalize unavailable evidence into a successful receipt.
