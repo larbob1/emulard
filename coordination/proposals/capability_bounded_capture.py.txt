@@ -130,12 +130,19 @@ def collect(stdout_fd, stderr_fd, *, cap, deadline_ns):
                     if not raw:
                         eof[index] = True
                         selector.unregister(key.fd)
-                        continue
-                    kept = min(remaining, len(raw))
-                    buffers[index].extend(raw[:kept])
-                    remaining -= kept
-                    if len(raw) > kept:
+                    else:
+                        kept = min(remaining, len(raw))
+                        buffers[index].extend(raw[:kept])
+                        remaining -= kept
                         excess = len(raw) - kept
+                    # A read or scheduler delay may cross the deadline.
+                    # Preserve actual observations but do not credit a
+                    # late excess byte as a successful limit witness.
+                    if time.monotonic_ns() >= deadline_ns:
+                        status = "deadline"
+                        stop = True
+                        break
+                    if excess:
                         status = "limit_rejected"
                         stop = True
                         break
