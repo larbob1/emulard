@@ -1,0 +1,196 @@
+"""Inert exact outer invocation for proposed ordinary synthetic testing only.
+
+No entry point. Not approved to execute. Trusted assistant-side Linux
+sandbox, no network/credentials, exact reviewed source bytes, private base.
+The original hard containment scope remains controlling until explicit
+owner adoption of the alternative and separate exact one-time approval.
+This wrapper observes outcomes; it is not a production controller.
+"""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import time
+import types
+
+STORE = "3156958068cd1c51b9f9b5e9acb1b2ed2d956b4f"
+HARNESS = "ed94cf47d8362ab69453599b98387ab23f954218"
+LAUNCHER = "abce78c37d933c70ffdf5c3d5ed4dc620b7b9925"
+CAP = 1048576
+TOTAL_NS = 30_000_000_000
+
+
+def _blob(raw, expected):
+    if type(raw) is not bytes or not 0 < len(raw) <= 65536:
+        raise ValueError("source bytes")
+    actual = hashlib.sha1(b"blob " + str(len(raw)).encode("ascii") +
+                          b"\0" + raw).hexdigest()
+    if actual != expected:
+        raise ValueError("source pin")
+
+
+def _inventory(base):
+    """Bound inventory; never delete unknown or residual objects."""
+    s = base.lstat()
+    if (not stat.S_ISDIR(s.st_mode) or s.st_uid != os.geteuid()
+            or stat.S_IMODE(s.st_mode) != 0o700):
+        raise ValueError("base identity")
+    with os.scandir(base) as entries:
+        names = []
+        for entry in entries:
+            if len(names) == 16:
+                raise ValueError("inventory exceeds observation cap")
+            names.append(entry.name)
+    return (s.st_dev, s.st_ino), tuple(sorted(names))
+
+
+def _pairs(items):
+    result = {}
+    for key, value in items:
+        if key in result:
+            raise ValueError("duplicate witness key")
+        result[key] = value
+    return result
+
+
+def _check_receipt(receipt):
+    if type(receipt) is not dict:
+        raise ValueError("missing launcher receipt")
+    raw = receipt.get("raw")
+    if (type(raw) is not dict or set(raw) != {"stdout","stderr"}
+            or any(type(v) is not bytes for v in raw.values())
+            or sum(map(len, raw.values())) > CAP):
+        raise ValueError("raw witness")
+    evidence = receipt.get("stream_evidence")
+    expected = {name:{"length":len(value),
+                      "sha256":hashlib.sha256(value).hexdigest()}
+                for name,value in raw.items()}
+    if evidence != expected:
+        raise ValueError("stream evidence mismatch")
+    # Keep failed and partial receipts as evidence, never a success.
+    if receipt.get("accepted") is not True:
+        return False
+    if (receipt.get("primary_failure") is not None
+            or receipt.get("cleanup_errors") != []
+            or receipt.get("creation") != "owned"
+            or receipt.get("child_disposition") != "reaped"
+            or type(receipt.get("exit_code")) is not int
+            or receipt["exit_code"] != 0
+            or receipt.get("cleanup") != "namespace_absent"
+            or receipt.get("work_complete") is not True
+            or type(receipt.get("elapsed_ns")) is not int
+            or not 0 < receipt["elapsed_ns"] < TOTAL_NS
+            or receipt.get("eof") != {"stdout":True,"stderr":True}):
+        raise ValueError("incomplete launcher disposition")
+    out = raw["stdout"]
+    if raw["stderr"] or not out.endswith(b"\n"):
+        raise ValueError("incomplete output")
+    lines = out[:-1].decode("utf-8", errors="strict").split("\n")
+    if len(lines) != 14:
+        raise ValueError("marker count")
+    rows = [json.loads(line, object_pairs_hook=_pairs) for line in lines]
+    if rows[0] != {"python":"3.13.5","sqlite":"3.46.1","blob":STORE}:
+        raise ValueError("version or source")
+    for n,row in enumerate(rows[1:13],1):
+        if (type(row) is not dict or type(row.get("case")) is not int
+                or row != {"case":n,"result":"pass"}):
+            raise ValueError("case witness")
+    if (type(rows[13]) is not dict or type(rows[13].get("cases")) is not int
+            or rows[13] != {"cases":12,"result":"complete"}
+            or rows != receipt.get("rows")):
+        raise ValueError("final witness")
+    return True
+
+
+def invoke_once(store_bytes, harness_bytes, launcher_bytes, *,
+                private_base, interpreter_sha256):
+    """Exact proposed single call, after separate scope and execution approval.
+
+    Trusted outer tool must first authenticate this wrapper, the source
+    pins, approved interpreter digest and scope, create/select a fresh
+    dedicated private base, establish exclusive ownership (including
+    same-UID and ancestors), verify network-disabled environment and no
+    credentials, and retain a durable no-retry attempt disposition.
+    Do not execute or import the harness in the outer interpreter.
+
+    Caller must preserve actual raw receipt bytes privately, independently
+    observe tool completion and receipt arrival inside the approved
+    observed deadline, and verify final inventory. Absent/cancelled/late
+    receipt is unknown, never repeat. No platform hard enforcement claim.
+    """
+    start = time.monotonic_ns()
+    end = start + TOTAL_NS
+    base = None
+    before = None
+    after = None
+    receipt = None
+    invocation = "not_attempted"
+    failure = None
+    inventory_failure = None
+    verified = False
+    try:
+        if (type(interpreter_sha256) is not str
+                or re.fullmatch(r"[0-9a-f]{64}", interpreter_sha256) is None):
+            raise ValueError("missing interpreter pin")
+        base = Path(private_base)
+        if not base.is_absolute() or base.resolve(strict=True) != base:
+            raise ValueError("noncanonical base")
+        before = _inventory(base)
+        if before[1]:
+            raise ValueError("base not initially empty")
+        _blob(store_bytes,STORE)
+        _blob(harness_bytes,HARNESS)
+        _blob(launcher_bytes,LAUNCHER)
+        if time.monotonic_ns() >= end:
+            raise TimeoutError("outer staging deadline")
+        # Execute only the exact reviewed launcher module in memory.
+        # It has no automatic entry point and launches the fixed child
+        # only through its explicitly invoked run_once below.
+        module = types.ModuleType("d35_reviewed_launcher")
+        exec(compile(launcher_bytes,"d35_reviewed_launcher.py","exec"),
+             module.__dict__)
+        if time.monotonic_ns() >= end:
+            raise TimeoutError("outer import deadline")
+        invocation = "uncertain"
+        receipt = module.run_once(store_bytes,harness_bytes,
+                                  private_base=base,
+                                  interpreter_sha256=interpreter_sha256)
+        invocation = "returned"
+        # The launcher uses its own nonrenewable 30s observation, which
+        # begins later than this wrapper. This earlier deadline takes
+        # precedence for acceptance, but does not interrupt blocked calls.
+        if time.monotonic_ns() >= end:
+            raise TimeoutError("late outer receipt")
+        verified = _check_receipt(receipt)
+        if receipt.get("interpreter_sha256") != interpreter_sha256:
+            raise ValueError("interpreter receipt mismatch")
+    except BaseException as exc:
+        failure = {"type":type(exc).__name__,"detail":str(exc)[:512]}
+    finally:
+        # Inventory even when creation/receipt is unknown. A missing
+        # return path, empty inventory, or no known root is not proof of
+        # noncreation/retirement. Never clean up unknown residue here.
+        if base is not None and before is not None:
+            try:
+                after = _inventory(base)
+            except BaseException as exc:
+                inventory_failure = {"type":type(exc).__name__,
+                                     "detail":str(exc)[:512]}
+    elapsed = time.monotonic_ns()-start
+    accepted = (invocation == "returned" and failure is None
+                and inventory_failure is None and verified
+                and before is not None and before[1] == ()
+                and after == before and 0 < elapsed < TOTAL_NS)
+    return {"accepted":accepted,"invocation":invocation,
+            "failure":failure,"inventory_failure":inventory_failure,
+            "before":before,"after":after,"observed_elapsed_ns":elapsed,
+            "receipt":receipt,"retry_permitted":False}
+
+
+# No invocation at import. No DB operation, process launch or tests here.
+# The exact tool caller must record actual tool disposition/arrival; this
+# returned sample is not that independent observation. Private paths/raw
+# output must not be published. Namespace absence is not physical release.
+# No capability/native/production authorization or performance credit.
