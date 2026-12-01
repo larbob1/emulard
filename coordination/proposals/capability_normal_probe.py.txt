@@ -1,0 +1,54 @@
+"""Inert D35 fixed normal-probe program and exact output oracle.
+
+No entry point, process creation, filesystem or network operations here.
+The program bytes are a proposal for a future reviewed disposable probe,
+not authorization to execute. The trusted supervisor must bind the exact
+program bytes, pinned interpreter/executable identity, reviewed invocation,
+environment, process identity, reservation and domain before any launch.
+
+Normal completion is deliberately small and nonempty. It does not test
+memory, task, CPU, disk, output or deadline limit enforcement.
+"""
+import hashlib
+import re
+
+PROGRAM = (
+    b"import os\n"
+    b"witness = b'D35_NORMAL_COMPLETE_V1\\n'\n"
+    b"if os.write(1, witness) != len(witness):\n"
+    b"    raise SystemExit(1)\n"
+)
+STDOUT = b"D35_NORMAL_COMPLETE_V1\n"
+STDERR = b""
+EXIT_CODE = 0
+
+
+def program_digest():
+    return hashlib.sha256(PROGRAM).hexdigest()
+
+
+def matches_normal_witness(*, observed_program_digest, stdout, stderr, exit_code):
+    """Exact raw witness predicate, not proof of execution or provenance.
+
+    The externally authenticated digest must identify actual program bytes
+    supplied to the exact launched interpreter, not merely this constant.
+    The independently observed direct exit must come from that process.
+    Both capture streams must separately pass complete capture, strict EOF,
+    bounded bytes and operation identity checks. No substitution of text,
+    trimming, decoding, marker search or empty-but-valid EOF evidence.
+    """
+    return (
+        type(observed_program_digest) is str
+        and re.fullmatch(r"[0-9a-f]{64}", observed_program_digest) is not None
+        and observed_program_digest == program_digest()
+        and type(stdout) is bytes and stdout == STDOUT
+        and type(stderr) is bytes and stderr == STDERR
+        and type(exit_code) is int and exit_code == EXIT_CODE
+    )
+
+
+# No caller-supplied program, arguments or dynamic execution.
+# A matching witness does not establish actual domain containment, limits,
+# cleanup, clock provenance or approval. The future composed normal cleanup
+# must consume this predicate in addition to transport and lifecycle checks;
+# do not convert it into a rev2 receipt or treat it as a capability pass.
