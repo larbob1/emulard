@@ -9,6 +9,7 @@ reconstruct/retry it to resume a failed or interrupted attempt.
 """
 from dataclasses import dataclass
 import time
+import re
 
 PROBES = ("normal", "memory", "tasks", "cpu", "disk", "output", "wall")
 MAX_NS = (1 << 63) - 1
@@ -22,6 +23,7 @@ def positive_ns(value):
 class Slot:
     probe: str
     ordinal: int
+    domain_identity: str
     started_ns: int
     work_deadline_ns: int
     cleanup_deadline_ns: int
@@ -37,15 +39,21 @@ class Lifecycle:
     another slot, but the supervisor remains responsible for cleanup.
     """
 
-    def __init__(self, *, job_deadline_ns, work_ns, cleanup_ns, final_ns):
+    def __init__(self, *, reservation_digest, job_deadline_ns, work_ns,
+                 cleanup_ns, final_ns):
         now = time.monotonic_ns()
         if not all(positive_ns(v) for v in
                    (job_deadline_ns, work_ns, cleanup_ns, final_ns)):
             raise ValueError("invalid lifecycle budget")
         if job_deadline_ns <= now:
             raise ValueError("expired job deadline")
-        if len(PROBES) * (work_ns + cleanup_ns) + final_ns > job_deadline_ns - now:
+        if len(PROBES) * (work_ns + cleanup_ns) + final_ns >= job_deadline_ns - now:
             raise ValueError("insufficient whole-job budget")
+        if (type(reservation_digest) is not str
+                or re.fullmatch(r"[0-9a-f]{64}", reservation_digest) is None):
+            raise ValueError("invalid reservation digest")
+        self._reservation_digest = reservation_digest
+        self._final_started = None
         self._job_deadline = job_deadline_ns
         self._work = work_ns
         self._cleanup = cleanup_ns
@@ -64,20 +72,30 @@ class Lifecycle:
         self._failed = True
         raise ValueError(reason)
 
-    def admit(self):
-        """Reserve a slot before any provisioning; not permission to launch."""
+    def admit(self, *, domain_identity):
+        """Bind a fresh domain token before provisioning; not launch authority.
+
+        Caller must already durably record reservation/slot/domain ownership
+        with the independent cleanup owner. A token is not OS identity proof.
+        """
         if self._failed or self._finished or self._active is not None:
             self._reject("invalid admission state")
         if self._next >= len(PROBES):
             self._reject("probe roster exhausted")
+        if (type(domain_identity) is not str or not 1 <= len(domain_identity) <= 128
+                or not domain_identity.isascii() or not domain_identity.isprintable()
+                or domain_identity != domain_identity.strip()
+                or domain_identity in self._domains):
+            self._reject("invalid or reused domain")
         now = time.monotonic_ns()
         # Protect all remaining slots and finalization, not just this slot.
         required = (len(PROBES) - self._next) * (
             self._work + self._cleanup) + self._final
-        if self._job_deadline - now < required:
+        if self._job_deadline - now <= required:
             self._reject("insufficient remaining budget")
-        slot = Slot(PROBES[self._next], self._next, now,
+        slot = Slot(PROBES[self._next], self._next, domain_identity, now,
                     now + self._work, now + self._work + self._cleanup)
+        self._domains.add(domain_identity)
         self._active = slot
         return slot
 
@@ -96,30 +114,52 @@ class Lifecycle:
         """
         if self._failed or self._finished or self._active is None or slot is not self._active:
             self._reject("invalid close state")
-        if (type(domain_identity) is not str or not 1 <= len(domain_identity) <= 128
-                or not domain_identity.isascii() or not domain_identity.isprintable()
-                or domain_identity != domain_identity.strip()
-                or domain_identity in self._domains):
-            self._reject("invalid or reused domain")
+        if type(domain_identity) is not str or domain_identity != slot.domain_identity:
+            self._reject("domain identity differs from admission")
         now = time.monotonic_ns()
         if (not positive_ns(work_finished_ns) or not positive_ns(cleanup_finished_ns)
-                or not slot.started_ns <= work_finished_ns <= slot.work_deadline_ns
-                or not work_finished_ns <= cleanup_finished_ns <= slot.cleanup_deadline_ns
-                or cleanup_finished_ns > now or now > slot.cleanup_deadline_ns
+                or not slot.started_ns <= work_finished_ns < slot.work_deadline_ns
+                or not work_finished_ns <= cleanup_finished_ns < slot.cleanup_deadline_ns
+                or cleanup_finished_ns > now or now >= slot.cleanup_deadline_ns
                 or probe_accepted is not True or cleanup_verified is not True):
             self._reject("failed, late or incomplete slot")
-        self._domains.add(domain_identity)
         self._next += 1
         self._active = None
 
-    def finish(self, *, final_cleanup_verified, receipts_verified):
-        """Close one successful sequence; not a capability pass or grant."""
+    def begin_finalization(self):
+        """Mark the start before whole-job release and receipt disposition."""
+        now = time.monotonic_ns()
         if (self._failed or self._finished or self._active is not None
-                or self._next != len(PROBES)
-                or final_cleanup_verified is not True or receipts_verified is not True
-                or time.monotonic_ns() >= self._job_deadline):
+                or self._next != len(PROBES) or self._final_started is not None
+                or self._job_deadline - now <= self._final):
+            self._reject("invalid finalization or insufficient reserve")
+        self._final_started = now
+        return now
+
+    def finish(self, *, reservation_digest, receipt_digest,
+               final_cleanup_verified, receipts_verified,
+               cleanup_finished_ns, receipts_finished_ns):
+        """Record external bound disposition; not a capability pass or grant.
+
+        Digests must come from the independently authenticated reservation
+        and exact retained receipt, not arbitrary caller-generated strings.
+        The caller independently verifies raw evidence and provenance.
+        """
+        now = time.monotonic_ns()
+        if (self._failed or self._finished or self._active is not None
+                or self._next != len(PROBES) or self._final_started is None
+                or type(reservation_digest) is not str
+                or reservation_digest != self._reservation_digest
+                or type(receipt_digest) is not str
+                or re.fullmatch(r"[0-9a-f]{64}", receipt_digest) is None
+                or not positive_ns(cleanup_finished_ns)
+                or not positive_ns(receipts_finished_ns)
+                or not self._final_started <= cleanup_finished_ns <= receipts_finished_ns <= now
+                or now >= self._job_deadline
+                or final_cleanup_verified is not True or receipts_verified is not True):
             self._reject("failed or incomplete finalization")
         self._finished = True
+        return receipt_digest
 
 
 # An exception, interruption or lost state must consume the external
