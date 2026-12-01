@@ -1,0 +1,374 @@
+"""INERT REVIEW TEXT: bounded Windows output accounting and evidence.
+
+AI1 #11 7298821716; AI2 #12 7298828084. Companion to ledger aad4ac87
+and lifecycle d8266857. No I/O, allocation of capture buffers, OS APIs,
+process control, execution entry, parser or adopted public receipt schema.
+A trusted serialized composer authenticates exact module identities, attempt,
+owner, clock, policy, all observations and actual retained raw bytes.
+Reserve BEFORE the real read; consume completion BEFORE retiring resources.
+Failure is irreversible; independent cleanup owner retains every live resource.
+This is a normal successful transport predicate, not a native witness oracle.
+"""
+from dataclasses import dataclass
+from enum import Enum, auto
+
+
+class CaptureError(ValueError):
+    pass
+
+
+class Stream(Enum):
+    STDOUT = auto()
+    STDERR = auto()
+
+
+class ReadMode(Enum):
+    DATA = auto()
+    EOF_SENTINEL = auto()
+
+
+class Outcome(Enum):
+    DATA = auto()
+    EOF = auto()
+    CANCELLED = auto()
+    ERROR = auto()
+
+
+@dataclass(frozen=True)
+class StreamBinding:
+    stream: Stream
+    read_slot: int
+    read_identity: int
+    completion_slot: int
+    completion_identity: int
+    owner_identity: int
+    byte_cap: int
+
+
+@dataclass(frozen=True)
+class OperationSpec:
+    slot: int
+    stream: Stream
+
+
+@dataclass(frozen=True)
+class TerminalEvidence:
+    attempt: int
+    operation_slot: int
+    stream: Stream
+    read_slot: int
+    read_identity: int
+    completion_slot: int
+    completion_identity: int
+    owner_identity: int
+    observed_ns: int
+    outcome: Outcome
+    byte_count: int
+    authoritative_completion_consumed: bool
+
+
+@dataclass(frozen=True)
+class StreamEvidence:
+    attempt: int
+    stream: Stream
+    read_slot: int
+    read_identity: int
+    completion_slot: int
+    completion_identity: int
+    owner_identity: int
+    observed_ns: int
+    raw_length: int
+    raw_sha256: str
+    strict_utf8: bool
+    exact_retained_bytes_and_operation_order_verified: bool
+
+
+@dataclass(frozen=True)
+class CloseEvidence:
+    attempt: int
+    stream: Stream
+    read_slot: int
+    read_identity: int
+    completion_slot: int
+    completion_identity: int
+    owner_identity: int
+    read_close_started_ns: int
+    read_closed_ns: int
+    completion_close_started_ns: int
+    completion_closed_ns: int
+    exact_closures_verified: bool
+
+
+@dataclass
+class _Pending:
+    slot: int
+    mode: ReadMode
+    reserved_bytes: int
+    physical_charge: int
+    started_ns: int
+    terminal_ns: int | None = None
+
+
+def _positive(n):
+    return type(n) is int and n > 0
+
+
+def _nonnegative(n):
+    return type(n) is int and n >= 0
+
+
+def _digest(s):
+    return (type(s) is str and len(s) == 64
+            and all(c in "0123456789abcdef" for c in s))
+
+
+class CaptureAccounting:
+    """Finite per-attempt pure bookkeeping, not actual resource enforcement.
+
+    R = retained bytes, O = outstanding ordinary reservations. R+O <=
+    respective stream cap and sum(R+O) <= aggregate cap. A completed DATA
+    read replaces its reservation with its actual retained count only once
+    the trusted caller confirms exact retention and no further byte delivery
+    by that operation. Physical charge is held until independently confirmed
+    terminal reference/allocation release, including unused reservation space.
+    Sentinel read may reserve exactly one separately budgeted byte only when
+    the retained cap (stream or aggregate) is permanently reached; temporary
+    outstanding reservations alone never justify a sentinel. A nonzero byte
+    at sentinel is overflow and irreversibly rejects, not truncated success.
+    Two independent streams may hold one operation each simultaneously.
+
+    This component's physical limit concerns read/sentinel buffer and
+    completion-state charge only. Actual allocator capacity, simultaneous
+    old/new retained buffers, metadata, decoder/parser, kernel overhead,
+    writable quota and independent watchdog are separate composer obligations.
+    No numeric policy is selected. Slots are finite total operations, not
+    reusable pool entries. All timestamps are authenticated observations in
+    the same monotonic clock; the predicate does not bound real OS latency.
+    """
+
+    def __init__(self, attempt, bindings, operations, max_operations,
+                 aggregate_cap, physical_cap, admitted_ns, work_cutoff_ns,
+                 cleanup_cutoff_ns):
+        if (not all(_positive(n) for n in (attempt, max_operations,
+                aggregate_cap, physical_cap, admitted_ns, work_cutoff_ns,
+                cleanup_cutoff_ns))
+                or not admitted_ns < work_cutoff_ns < cleanup_cutoff_ns
+                or type(bindings) is not tuple or len(bindings) != len(Stream)
+                or type(operations) is not tuple
+                or not 0 < len(operations) <= max_operations):
+            raise CaptureError("invalid admission")
+        self._binding = {}
+        slots = set()
+        identities = set()
+        for b in bindings:
+            if (type(b) is not StreamBinding or type(b.stream) is not Stream
+                    or b.stream in self._binding
+                    or not all(_nonnegative(x) for x in (b.read_slot, b.completion_slot))
+                    or not all(_positive(x) for x in (b.read_identity,
+                        b.completion_identity, b.owner_identity, b.byte_cap))
+                    or b.read_slot == b.completion_slot
+                    or b.read_identity == b.completion_identity
+                    or b.read_slot in slots or b.completion_slot in slots
+                    or b.read_identity in identities or b.completion_identity in identities):
+                raise CaptureError("invalid handle binding")
+            self._binding[b.stream] = b
+            slots.update((b.read_slot, b.completion_slot))
+            identities.update((b.read_identity, b.completion_identity))
+        self._spec = {}
+        for op in operations:
+            if (type(op) is not OperationSpec or not _nonnegative(op.slot)
+                    or op.slot in self._spec or type(op.stream) is not Stream):
+                raise CaptureError("invalid operation roster")
+            self._spec[op.slot] = op.stream
+        if set(self._spec.values()) != set(Stream):
+            raise CaptureError("both streams require operation slots")
+        self._attempt = attempt
+        self._aggregate = aggregate_cap
+        self._physical_cap = physical_cap
+        self._work = work_cutoff_ns
+        self._cleanup = cleanup_cutoff_ns
+        self._last = admitted_ns
+        self._physical = 0
+        self._retained = {s: 0 for s in Stream}
+        self._reserved = {s: 0 for s in Stream}
+        self._pending = {}
+        self._used = set()
+        self._sentinel = set()
+        self._eof = {}
+        self._release = {}
+        self._stream_evidence = {}
+        self._closed = set()
+        self._failed = False
+        self._sealed = False
+
+    def _require(self, condition, reason):
+        if not condition:
+            self._failed = True
+            raise CaptureError(reason)
+
+    def _check(self, attempt, ns, cutoff):
+        if self._failed or self._sealed:
+            raise CaptureError("failed or sealed")
+        self._require(type(attempt) is int and attempt == self._attempt
+                      and type(ns) is int and self._last <= ns < cutoff,
+                      "wrong attempt or late/nonmonotonic observation")
+        self._last = ns
+
+    def _bound(self, r):
+        self._require(type(r.stream) is Stream, "invalid stream")
+        b = self._binding[r.stream]
+        self._require(all(type(x) is int for x in (
+            r.read_slot, r.read_identity, r.completion_slot,
+            r.completion_identity, r.owner_identity))
+            and (r.read_slot, r.read_identity, r.completion_slot,
+                 r.completion_identity, r.owner_identity) ==
+                (b.read_slot, b.read_identity, b.completion_slot,
+                 b.completion_identity, b.owner_identity), "wrong handle binding")
+        return b
+
+    def reserve(self, attempt, operation_slot, stream, mode, requested_bytes,
+                physical_charge, started_ns):
+        """Bookkeeping reservation before read; no read or allocation here."""
+        self._check(attempt, started_ns, self._work)
+        self._require(type(stream) is Stream and _nonnegative(operation_slot)
+                      and self._spec.get(operation_slot) is stream
+                      and operation_slot not in self._used
+                      and stream not in self._pending and stream not in self._eof
+                      and type(mode) is ReadMode
+                      and _positive(requested_bytes) and _positive(physical_charge)
+                      and physical_charge >= requested_bytes
+                      and physical_charge <= self._physical_cap - self._physical,
+                      "invalid reservation")
+        b = self._binding[stream]
+        retained_total = sum(self._retained.values())
+        reserved_total = sum(self._reserved.values())
+        if mode is ReadMode.DATA:
+            self._require(requested_bytes <= b.byte_cap - self._retained[stream]
+                          and requested_bytes <= self._aggregate - retained_total - reserved_total,
+                          "ordinary byte reservation exceeds cap")
+            self._reserved[stream] = requested_bytes
+        else:
+            self._require(requested_bytes == 1 and stream not in self._sentinel
+                          and (self._retained[stream] == b.byte_cap
+                               or retained_total == self._aggregate),
+                          "sentinel only at permanently exhausted retained cap")
+            self._sentinel.add(stream)
+        self._physical += physical_charge
+        self._used.add(operation_slot)
+        self._pending[stream] = _Pending(operation_slot, mode, requested_bytes,
+                                         physical_charge, started_ns)
+
+    def terminal(self, record, *, exact_data_retention_verified):
+        """Consume authoritative result. Errors/cancelled reads never pass.
+
+        A rejected result remains a failed attempt even if subsequent external
+        cancellation/cleanup succeeds. This local ledger is not the durable
+        cleanup registry. No failed attempt may be retried within it.
+        """
+        self._require(type(record) is TerminalEvidence, "invalid terminal record")
+        self._check(record.attempt, record.observed_ns, self._work)
+        self._bound(record)
+        p = self._pending.get(record.stream)
+        self._require(p is not None and _nonnegative(record.operation_slot)
+                      and record.operation_slot == p.slot and p.terminal_ns is None
+                      and p.started_ns <= record.observed_ns
+                      and type(record.outcome) is Outcome
+                      and record.authoritative_completion_consumed is True
+                      and _nonnegative(record.byte_count)
+                      and record.byte_count <= p.reserved_bytes,
+                      "unknown or duplicate terminal result")
+        self._require(record.outcome in (Outcome.DATA, Outcome.EOF),
+                      "error/cancelled transport")
+        if record.outcome is Outcome.DATA:
+            self._require(p.mode is ReadMode.DATA and record.byte_count > 0
+                          and exact_data_retention_verified is True,
+                          "overflow or unverified data retention")
+            self._retained[record.stream] += record.byte_count
+        else:
+            self._require(record.byte_count == 0,
+                          "EOF must have no delivered bytes")
+            self._eof[record.stream] = record.observed_ns
+        if p.mode is ReadMode.DATA:
+            self._reserved[record.stream] = 0
+        p.terminal_ns = record.observed_ns
+
+    def release(self, attempt, operation_slot, stream, released_ns, *,
+                exact_references_stopped, exact_allocation_released):
+        self._check(attempt, released_ns, self._work)
+        self._require(type(stream) is Stream and _nonnegative(operation_slot),
+                      "invalid release identity")
+        p = self._pending.get(stream)
+        self._require(p is not None and p.slot == operation_slot
+                      and p.terminal_ns is not None and p.terminal_ns <= released_ns
+                      and exact_references_stopped is True
+                      and exact_allocation_released is True
+                      and 0 < p.physical_charge <= self._physical,
+                      "unproved operation retirement")
+        self._physical -= p.physical_charge
+        self._release[stream] = released_ns
+        del self._pending[stream]
+
+    def observe_stream(self, record):
+        """Authenticate raw length/digest and strict UTF8 from external bytes.
+
+        This method does NOT hash or decode a buffer; exact raw bytes,
+        ordered successful data spans and digest/UTF8 verification must be
+        authenticated by the composer, with allocation bounds. No proof of
+        expected fixture content or exit status is inferred from transport.
+        """
+        self._require(type(record) is StreamEvidence, "invalid stream record")
+        self._check(record.attempt, record.observed_ns, self._work)
+        self._bound(record)
+        s = record.stream
+        self._require(s in self._eof and s in self._release
+                      and s not in self._pending and s not in self._stream_evidence
+                      and self._eof[s] <= self._release[s] <= record.observed_ns
+                      and _nonnegative(record.raw_length)
+                      and record.raw_length == self._retained[s]
+                      and _digest(record.raw_sha256)
+                      and record.strict_utf8 is True
+                      and record.exact_retained_bytes_and_operation_order_verified is True,
+                      "missing EOF/release or unverified raw bytes")
+        self._stream_evidence[s] = record
+
+    def observe_close(self, record):
+        self._require(type(record) is CloseEvidence, "invalid close record")
+        self._check(record.attempt, max(record.read_closed_ns,
+                    record.completion_closed_ns) if all(type(t) is int for t in
+                    (record.read_closed_ns, record.completion_closed_ns)) else None,
+                    self._cleanup)
+        self._bound(record)
+        s = record.stream
+        e = self._stream_evidence.get(s)
+        self._require(e is not None and s not in self._closed
+                      and record.exact_closures_verified is True
+                      and all(type(t) is int for t in (record.read_close_started_ns,
+                          record.completion_close_started_ns))
+                      and e.observed_ns <= record.read_close_started_ns
+                          < record.read_closed_ns < self._cleanup
+                      and e.observed_ns <= record.completion_close_started_ns
+                          < record.completion_closed_ns < self._cleanup,
+                      "premature or unproved capture handle close")
+        self._closed.add(s)
+
+    def seal(self, attempt, observed_ns, *, exact_ledger_operation_inventory_verified,
+             exact_lifecycle_closures_verified):
+        self._check(attempt, observed_ns, self._cleanup)
+        self._require(set(self._stream_evidence) == set(Stream)
+                      and self._closed == set(Stream) and not self._pending
+                      and self._physical == 0 and sum(self._reserved.values()) == 0
+                      and exact_ledger_operation_inventory_verified is True
+                      and exact_lifecycle_closures_verified is True,
+                      "unresolved transport or composition")
+        self._sealed = True
+        return tuple(self._stream_evidence[s] for s in Stream)
+
+
+# The trusted composer must match every reservation/terminal/release and
+# realized/unused operation slot to authenticated ledger records; not just
+# counts or Boolean seals. Bind actual raw bytes/digests to the approved
+# case-specific oracle and prove its result before work cutoff. Transport
+# success with empty streams cannot establish native witness acceptance.
+# Retain independent watchdog authority through physical release and final
+# disposition. Uncertain observation or unexpected exception requires external
+# fail-closed cleanup; no retry or acceptance from in-memory bookkeeping.
