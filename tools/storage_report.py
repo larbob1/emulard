@@ -46,19 +46,26 @@ def summarize_storage(lines, skip=0):
     if skip < 0:
         raise ValueError("warmup must be nonnegative")
     configs, started, rows = [], [], []
+    ambiguous_startup = 0
     seen = skipped = invalid = 0
     physical = dict.fromkeys(PHYSICAL_MARKERS, 0)
     for line in lines:
         for key, marker in PHYSICAL_MARKERS.items():
             if marker in line:
                 physical[key] += 1
-        if "dstorage: worker configuration" in line:
-            workers = numeric_field(line, "workers", True)
-            default = numeric_field(line, "default", True)
-            configs.append({"configured": workers, "automatic": default}
-                           if workers is not None and default is not None and 0 < workers <= default else None)
-        elif "dstorage: workers" in line:
-            started.append(numeric_field(line, "workers", True))
+        config_markers = line.count("dstorage: worker configuration")
+        start_markers = line.count("dstorage: workers")
+        if config_markers or start_markers:
+            if config_markers + start_markers != 1 or WINDOW_MARKER.search(line):
+                ambiguous_startup += 1
+            elif config_markers:
+                workers = numeric_field(line, "workers", True)
+                default = numeric_field(line, "default", True)
+                configs.append({"configured": workers, "automatic": default}
+                               if workers is not None and default is not None
+                               and 0 < workers <= default else None)
+            else:
+                started.append(numeric_field(line, "workers", True))
         # Recognize a truncated marker even when the separating space
         # or all subsequent fields were lost. Use the same marker for
         # warmup accounting and validation.
@@ -81,7 +88,8 @@ def summarize_storage(lines, skip=0):
     configuration = configs[0] if len(configs) == 1 else None
     actual = started[0] if len(started) == 1 else None
     valid_config = (configuration is not None and actual is not None
-                    and 0 < actual <= configuration["configured"])
+                    and 0 < actual <= configuration["configured"]
+                    and not ambiguous_startup)
     return {
         "worker_configuration": configuration,
         "physical_destination_observations": physical,
@@ -96,6 +104,10 @@ def summarize_storage(lines, skip=0):
         "configuration_records": len(configs),
         "worker_start_records": len(started),
         "worker_configuration_verified": valid_config,
+        "ambiguous_startup_lines": ambiguous_startup,
+        "worker_start_status": ("unverified" if not valid_config else
+                                "partial_spawn" if actual < configuration["configured"]
+                                else "configured_spawn_count_matched"),
         "windows_seen": seen,
         "windows_skipped": skipped,
         "windows_invalid_after_warmup": invalid,
@@ -110,7 +122,7 @@ def summarize_storage(lines, skip=0):
         "staging_waits": sum(row["staging_waits"] for row in rows) if rows else None,
         "waiting_snapshot_median": median(row["waiting"] for row in rows) if rows else None,
         "waiting_snapshot_max": max((row["waiting"] for row in rows), default=None),
-        "note": "Reported activity windows only; idle periods and trailing partial windows may be absent. Rounded destination throughput counts finished requests, not verified successful I/O. Waiting is a queue snapshot, not starvation duration; staging waits are a count. Worker time overlaps. Configuration and workload must be verified separately.",
+        "note": "Reported activity windows only; idle periods and trailing partial windows may be absent. Rounded destination throughput counts finished requests, not verified successful I/O. Waiting is a queue snapshot, not starvation duration; staging waits are a count. Worker time overlaps. Configuration and workload must be verified separately. Successful spawn counts do not establish worker liveness, health or actual concurrency; ambiguous startup lines invalidate configuration verification.",
     }
 
 
@@ -120,15 +132,22 @@ def compare_storage(baseline, candidate):
                  and report.get("physical_destination_failure_observed") is False
                  and not report["windows_invalid_after_warmup"] for report in (baseline, candidate))
     a, b = (report["weighted_destination_mb_per_s"] for report in (baseline, candidate))
+    starts_verified = all(report["worker_configuration_verified"]
+                          for report in (baseline, candidate))
+    contrast = (candidate["workers_started"] - baseline["workers_started"]
+                if starts_verified else None)
     return {
         "comparison_usable": usable,
+        "successful_spawn_count_difference": contrast,
+        "successful_spawn_count_contrast_observed": (
+            contrast != 0 if contrast is not None else None),
         "storage_page_lookup_execution_verified": False,
         "physical_destination_failure_observed": any(
             report.get("physical_destination_failure_observed") is True
             for report in (baseline, candidate)),
         "destination_rate_ratio": round(b / a, 4) if usable and a > 0 else None,
         "destination_rate_delta": round(b - a, 3) if usable else None,
-        "note": "Compare matched workload, cache state, log level and warmup. Window throughput is not gameplay FPS or successful-I/O throughput.",
+        "note": "Compare matched workload, cache state, log level and warmup. Window throughput is not gameplay FPS or successful-I/O throughput. Equal successful-spawn counts do not demonstrate a worker-count contrast; unequal counts do not establish actual concurrency or causal attribution.",
     }
 
 

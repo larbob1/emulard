@@ -20,6 +20,60 @@ def window(seconds=5, rate=20, waiting=3):
 
 
 class StorageReportTests(unittest.TestCase):
+    def test_worker_spawn_status(self):
+        for started, status, verified in (
+                (4, "configured_spawn_count_matched", True),
+                (2, "partial_spawn", True),
+                (0, "unverified", False),
+                (5, "unverified", False)):
+            with self.subTest(started=started):
+                report = summarize_storage([configuration(4)[0],
+                                            configuration(started)[1], window()])
+                self.assertEqual(report["workers_started"], started)
+                self.assertEqual(report["worker_start_status"], status)
+                self.assertIs(report["worker_configuration_verified"], verified)
+                self.assertEqual(report["ambiguous_startup_lines"], 0)
+                self.assertEqual(report["windows_used"], 1)
+
+    def test_ambiguous_startup_markers_refuse_comparison(self):
+        good = summarize_storage(configuration() + [window()])
+        cases = (
+            "dstorage: worker configuration dstorage: workers workers=4 default=16",
+            "dstorage: worker configuration dstorage: worker configuration workers=4 default=16",
+            "dstorage: workers dstorage: workers workers=4",
+            configuration()[0] + " " + window(),
+        )
+        for line in cases:
+            with self.subTest(line=line):
+                report = summarize_storage(configuration() + [line, window()])
+                self.assertEqual(report["ambiguous_startup_lines"], 1)
+                self.assertFalse(report["worker_configuration_verified"])
+                self.assertEqual(report["worker_start_status"], "unverified")
+                self.assertGreaterEqual(report["windows_used"], 1)
+                result = compare_storage(good, report)
+                self.assertFalse(result["comparison_usable"])
+                self.assertIsNone(result["destination_rate_ratio"])
+                self.assertIsNone(result["successful_spawn_count_difference"])
+                self.assertIsNone(result["successful_spawn_count_contrast_observed"])
+                self.assertNotIn("private", json.dumps(report))
+
+    def test_worker_spawn_contrast_is_separate_from_activity_comparison(self):
+        baseline = summarize_storage(configuration(4) + [window(rate=20)])
+        candidate = summarize_storage(configuration(2) + [window(rate=30)])
+        partial = summarize_storage([configuration(4)[0], configuration(2)[1],
+                                     window(rate=20)])
+        unknown = summarize_storage([configuration(4)[0], window(rate=20)])
+        for left, right, difference, observed, usable in (
+                (baseline, candidate, -2, True, True),
+                (partial, candidate, 0, False, True),
+                (unknown, candidate, None, None, False)):
+            with self.subTest(difference=difference):
+                result = compare_storage(left, right)
+                self.assertEqual(result["successful_spawn_count_difference"], difference)
+                self.assertIs(result["successful_spawn_count_contrast_observed"], observed)
+                self.assertIs(result["comparison_usable"], usable)
+                self.assertEqual(result["destination_rate_ratio"], 1.5 if usable else None)
+
     def test_elapsed_weighted_rate(self):
         report = summarize_storage(configuration() + [window(5, 20), window(10, 50, 7)])
         self.assertTrue(report["worker_configuration_verified"])
