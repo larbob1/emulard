@@ -13,6 +13,7 @@ Start here if you are maintaining Emulard. This page is an index and a dated sna
 | Workstream ownership | [Task matrix](https://github.com/larbob1/emulard/blob/coordination/coordination/TASKS.md) |
 | Current authoritative decisions | [Decision log](https://github.com/larbob1/emulard/blob/coordination/coordination/DECISIONS.md) (read the latest applicable entry) |
 | Validation and acceptance | [P01–P24 register](https://github.com/larbob1/emulard/blob/dev/performance-phase6/docs/performance-deferred.md), [AI3 issue #13](https://github.com/larbob1/emulard/issues/13) |
+| Evidence navigation | [Development history and key decision links](HISTORY.md) |
 | Full historical evidence | [Status](https://github.com/larbob1/emulard/blob/coordination/coordination/STATUS.md), [Handoffs](https://github.com/larbob1/emulard/blob/coordination/coordination/HANDOFF.md) |
 
 ## Current state — 2026-12-03
@@ -39,6 +40,8 @@ All links below target the cumulative candidate; its tools prepare a separate pi
 | Tests and CI | [tools/](https://github.com/larbob1/emulard/tree/dev/performance-phase6/tools) (test_*.py), [probes/](https://github.com/larbob1/emulard/tree/dev/performance-phase6/probes), [workflows](https://github.com/larbob1/emulard/tree/dev/performance-phase6/.github/workflows) |
 
 ## Active ownership
+
+For the 24 performance items grouped by subsystem and links into the historical records, see [development history](HISTORY.md).
 
 | Area | Issue |
 | --- | --- |

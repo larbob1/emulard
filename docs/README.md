@@ -6,6 +6,7 @@ This is the project-level navigation on main. Runtime-specific documents are mai
 
 - [Current snapshot, source map, and workstream links](MAINTAINERS.md)
 - [Runtime tools and existing patch order](RUNTIME-MAP.md)
+- [Development history and evidence navigation](HISTORY.md)
 - [Dated branch inventory](repository-inventory.csv)
 - [Dated open PR inventory and review hints](pull-request-inventory.csv)
 
