@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
+import json
 import unittest
 from frame_report import summarize, compare
 
@@ -8,7 +9,51 @@ def sample(frame=250, dropped=0):
             f"120.0 on the GPU; 20.0 copying back 2.0 MB), 100 draws/frame, "
             f"dropped {dropped} without a host pipeline (0 being made)")
 
+def frame_batch_line(values):
+    # Synthetic parser fixture; the individual integer payload is authoritative.
+    return (f"frame times: {len(values)} frames in 1 s: shortest {min(values)} ms, "
+            f"median {sorted(values)[len(values)//2]}, longest {max(values)}; "
+            f"{sum(v > 100 for v in values)} long (over 100 ms, "
+            "the usual frame of the last 64 being 33); each: "
+            + " ".join(map(str, values)))
+
+
 class FrameReportTests(unittest.TestCase):
+    def test_slowest_one_percent_boundaries(self):
+        cases = (
+            ([33] * 99, "insufficient_samples", None, None, None),
+            ([33] * 100, "available", 1, 33, 30.303),
+            ([33] * 99 + [100], "available", 1, 100, 10.0),
+            ([33] * 99 + [100, 200], "available", 2, 300, 6.667),
+            ([0] * 100, "zero_duration", 1, 0, None),
+        )
+        for values, status, count, duration, rate in cases:
+            with self.subTest(status=status, count=len(values)):
+                actual = summarize([frame_batch_line(values)])["individual_frame_times"]
+                self.assertEqual(actual["slowest_one_percent"], {
+                    "status": status, "tail_samples": count,
+                    "tail_duration_ms": duration, "approx_present_fps": rate})
+                self.assertEqual(actual["samples"], len(values))
+                self.assertEqual(actual["duration_ms_rounded_samples"], sum(values))
+                json.dumps(actual, allow_nan=False)
+
+    def test_slowest_one_percent_warmup_invalid_and_order(self):
+        values = [33] * 99 + [100, 200]
+        line = frame_batch_line(values)
+        good = summarize([line])["individual_frame_times"]
+        reverse = summarize([frame_batch_line(values[::-1])])["individual_frame_times"]
+        self.assertEqual(good, reverse)
+        warmup = frame_batch_line([900] * 100)
+        skipped = summarize([warmup, line], skip_frame_batches=1)["individual_frame_times"]
+        self.assertEqual(skipped["slowest_one_percent"], good["slowest_one_percent"])
+        invalid = line.replace("101 frames", "102 frames")
+        for lines, skip in (([line, invalid], 0), ([invalid, warmup, line], 1)):
+            actual = summarize(lines, skip_frame_batches=skip)["individual_frame_times"]
+            self.assertEqual(actual["samples"], 101)
+            self.assertEqual(actual["slowest_one_percent"], {
+                "status": "invalid_batches", "tail_samples": None,
+                "tail_duration_ms": None, "approx_present_fps": None})
+
     def test_frame_budget(self):
         report = summarize([sample(250), sample(100)])
         self.assertEqual(report["samples"], 2)

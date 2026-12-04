@@ -7,9 +7,22 @@ import sys
 import tempfile
 from benchmark_pairs import aggregate
 from frame_report import summarize
-from test_frame_report import sample
+from test_frame_report import sample, frame_batch_line
 
 class BenchmarkPairsTests(unittest.TestCase):
+    def test_slowest_one_percent_per_trial_and_legacy_report(self):
+        a = summarize([frame_batch_line([33] * 99 + [100])])
+        b = summarize([frame_batch_line([33] * 99 + [200])])
+        legacy = summarize([frame_batch_line([33] * 100)])
+        del legacy["individual_frame_times"]["slowest_one_percent"]
+        result = aggregate([(a, b), (legacy, b)])
+        row, old = result["runs"]
+        self.assertEqual(row["baseline_individual"]["slowest_one_percent"]["approx_present_fps"], 10)
+        self.assertEqual(row["candidate_individual"]["slowest_one_percent"]["approx_present_fps"], 5)
+        self.assertNotIn("slowest_one_percent", old["baseline_individual"])
+        self.assertTrue(old["individual_comparison_usable"])
+        self.assertEqual(result["usable_individual_pairs"], 2)
+
     def test_pairs(self):
         a = summarize([sample(300)])
         b = summarize([sample(150)])

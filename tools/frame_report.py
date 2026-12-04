@@ -153,8 +153,29 @@ def critical_evidence(usual, long, expected_usual, expected_long, unanchored, re
 
 def percentile(values, fraction):
     """Nearest rank, on the supplied sample population only."""
-    ordered = sorted(values)
+    return ordered_percentile(sorted(values), fraction)
+
+
+def ordered_percentile(ordered, fraction):
+    """Nearest rank of a population already sorted in ascending order."""
     return ordered[max(0, ceil(len(ordered) * fraction) - 1)] if ordered else None
+
+
+def slowest_one_percent(ordered, invalid_batches):
+    """Reciprocal mean of the slowest ceil(N/100) rounded present durations."""
+    unavailable = {"tail_samples": None, "tail_duration_ms": None,
+                   "approx_present_fps": None}
+    if invalid_batches:
+        return {"status": "invalid_batches", **unavailable}
+    n = len(ordered)
+    if n < 100:
+        return {"status": "insufficient_samples", **unavailable}
+    k = (n + 99) // 100
+    tail_ms = sum(ordered[-k:])
+    return {"status": "available" if tail_ms > 0 else "zero_duration",
+            "tail_samples": k, "tail_duration_ms": tail_ms,
+            "approx_present_fps": round(1000 * k / tail_ms, 3)
+            if tail_ms > 0 else None}
 
 # Cumulative power-of-two counters, not per-frame samples. Keep only
 # numeric allowlisted fields; output the latest observed record, not sums.
@@ -351,17 +372,21 @@ def summarize(lines, skip=0, skip_frame_batches=0, target_fps=10):
                 rows.append(row)
             else:
                 invalid_intervals += 1
+    # Sample order is no longer needed; reuse one sort for all tail metrics.
+    individual_frames.sort()
+    total_frame_ms = sum(individual_frames)
     actual = {
         "samples": len(individual_frames),
-        "duration_ms_rounded_samples": sum(individual_frames),
-        "approx_present_fps": round(1000 * len(individual_frames) / sum(individual_frames), 3) if sum(individual_frames) else None,
+        "duration_ms_rounded_samples": total_frame_ms,
+        "approx_present_fps": round(1000 * len(individual_frames) / total_frame_ms, 3) if total_frame_ms else None,
         "frames_within_target_ms": sum(ms <= target_ms for ms in individual_frames),
         "batches_skipped": min(batches_seen, skip_frame_batches),
         "batches_used": max(0, batches_seen - skip_frame_batches),
         "invalid_batches": invalid_batches,
-        "frame_ms_percentiles": {f"p{p}": percentile(individual_frames, p / 100) for p in (50, 90, 95, 99)},
-        "max_ms": max(individual_frames, default=None),
-        "note": "Individual present-to-present durations rounded to integer milliseconds. Approximate present FPS is sample count divided by the sum of rounded durations, not verified visible gameplay FPS. Independent of interval warmup and drop counts.",
+        "frame_ms_percentiles": {f"p{p}": ordered_percentile(individual_frames, p / 100) for p in (50, 90, 95, 99)},
+        "max_ms": individual_frames[-1] if individual_frames else None,
+        "slowest_one_percent": slowest_one_percent(individual_frames, invalid_batches),
+        "note": "Individual present-to-present durations rounded to integer milliseconds. Approximate present FPS is sample count divided by the sum of rounded durations, not verified visible gameplay FPS. Independent of interval warmup and drop counts. Slowest-one-percent FPS is the reciprocal mean of the slowest ceil(N/100) rounded durations (minimum 100 samples); unavailable for invalid batches or zero tail duration, not a gameplay acceptance metric.",
     }
     detailed = {"individual_frame_times": actual,
                 "shader_translation_drop_warning_lines": shader_drop_warning_lines,
