@@ -6,6 +6,27 @@ Emulard builds on [VIctory](https://github.com/fxceless/victory-fork) and is wor
 
 > **Early development:** Emulard is not ready for everyday gaming. There is no stable, ready-to-install release yet. Some games may fail to launch, show incorrect graphics, run slowly or crash.
 
+## Download and install the Linux preview
+
+[Download the production branch ZIP](https://github.com/larbob1/emulard/archive/refs/heads/production.zip). Extract it, open a terminal in the extracted folder, and run:
+
+```sh
+bash install.sh
+```
+
+The installer adds `~/.local/bin/emulard` for your user. To install somewhere else, pass `--prefix /path/to/directory`. The launcher uses a dedicated Proton prefix and mounts the supplied game directory read-only.
+
+For launch, use a 64-bit Linux desktop with Python 3, `bubblewrap`, `findmnt`, and Steam with Proton Experimental and Steam Linux Runtime 4. Supply a trusted VIctory-NVIDIA build with the `play --set` command, [Windows DXC](https://github.com/microsoft/DirectXShaderCompiler/releases) (`dxcompiler.dll` and `dxil.dll`), and your own Xbox game files. To build the tested runner revision from source, see the [VIctory-NVIDIA Linux build guide at `b97efa7`](https://git.gtahub.st/github/trustno1-coder--VIctory-NVIDIA/src/commit/b97efa7676fd67da32f7a4e55cf846034b6c117c/docs/linux-proton.md). The launcher stops when the cache drive has less than 10 GiB free. Its first launch may need additional space for private copies of Proton and the Steam runtime.
+
+```sh
+~/.local/bin/emulard --check "/path/to/game folder" \
+  --runner "/path/to/victory.exe" --dxc "/path/to/Windows DXC folder"
+```
+
+Run the same command without `--check` to start the game, or add `--preload` in place of `--check` to compile shaders before it starts. `emulard --help` lists the options for a custom Steam path, Proton build, and cache location.
+
+This branch provides an installable launcher preview. Gameplay performance and compatibility remain experimental. Testing on one Linux PC confirmed setup and menu rendering. The 8 GB VRAM / 16 GB RAM profile is a tuning target.
+
 ## What can it do today?
 
 | Feature | Current status |
