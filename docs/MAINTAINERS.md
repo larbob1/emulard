@@ -25,6 +25,8 @@ Start here if you are maintaining Emulard. This page is an index and a dated sna
 
 ## Find implementation by purpose
 
+[Complete runtime source map and patch order](RUNTIME-MAP.md) — all 73 tools categorized and the four existing preparation paths documented.
+
 All links below target the cumulative candidate; its tools prepare a separate pinned runtime checkout.
 
 | Purpose | Entry points |
