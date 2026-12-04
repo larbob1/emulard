@@ -25,6 +25,9 @@ implementation hashes must refer to the relocated files, not their
 compatibility entry points. Patches, native probes and workflow files
 retain their original paths.
 
+See the [maintenance review and validation checklist](docs/maintenance-validation.md)
+for the reviewed revisions, static evidence and remaining validation work.
+
 The status below is inherited historical baseline context, not fresh
 measurement of the maintenance branch. Runtime and import compatibility
 remain unvalidated; this reorganization authorizes no execution, CI
