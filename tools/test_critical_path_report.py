@@ -122,6 +122,23 @@ class CriticalPathTests(unittest.TestCase):
         self.assertEqual(report()["sequence_issues"], {"discontinuous_frame_windows": 1})
         self.assertFalse(report()["all_records_usable"])
 
+    def test_duplicate_decoded_json_keys_rejected(self):
+        good = json.dumps(fixture())
+        cases = (
+            good.replace('"complete": true', '"complete": false, "complete": true'),
+            good.replace('"lost_spans": 0', '"lost_spans": 1, "\\u006cost_spans": 0'),
+            good.replace('"kind": "mapping"', '"kind": "other", "kind": "mapping"'),
+            good[:-1] + ', "extra": {"x": 1, "x": 2}}',
+        )
+        for bad in cases:
+            self.assertNotEqual(bad, good)
+            with self.subTest(case=bad):
+                result = summarize([bad])
+                self.assertFalse(result["all_records_usable"])
+                self.assertIsNone(result["median_measured_chain_us"])
+                self.assertEqual(result["rejection_reasons"], {"duplicate_json_key": 1})
+
+
     def test_boolean_schema_rejected(self):
         f = fixture()
         f["schema"] = True

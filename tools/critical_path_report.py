@@ -128,6 +128,16 @@ def analyze(frame):
     }
 
 
+def unique_object(pairs):
+    """Reject ambiguous decoded JSON object keys, including nested objects."""
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate_json_key")
+        result[key] = value
+    return result
+
+
 def summarize(lines):
     results = []
     rejected = Counter()
@@ -140,7 +150,7 @@ def summarize(lines):
             continue
         records += 1
         try:
-            frame = json.loads(line)
+            frame = json.loads(line, object_pairs_hook=unique_object)
             if isinstance(frame, dict) and integer(frame.get("frame")):
                 fid = frame["frame"]
                 if fid in frame_ids:
@@ -162,7 +172,7 @@ def summarize(lines):
                        "invalid_or_duplicate_span_id", "span_outside_window_or_nonpositive",
                        "unknown_span_kind", "invalid_dependencies", "duplicate_or_self_dependency",
                        "invalid_presentation_terminal", "missing_dependency",
-                       "overlapping_or_reversed_dependency")
+                       "overlapping_or_reversed_dependency", "duplicate_json_key")
             rejected[reason if reason in allowed else "malformed_record"] += 1
             continue
         if result["status"] != "measured_dependency_chain":

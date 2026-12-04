@@ -105,6 +105,33 @@ class CpuTraceReportTests(unittest.TestCase):
             self.assertIsNone(strict(a, bad)["aggregate"])
         self.assertFalse(report(a)["terminal_verified"])
 
+    def test_duplicate_decoded_json_keys_rejected(self):
+        good = json.dumps(window())
+        cases = (
+            good.replace('"present_ok": true', '"present_ok": false, "present_ok": true'),
+            good.replace('"dropped": 0', '"dropped": 1, "\\u0064ropped": 0'),
+            good.replace('"kind": "execute"', '"kind": "other", "kind": "execute"'),
+            good[:-1] + ', "private_extra": {"x": 1, "x": 2}}',
+        )
+        for bad in cases:
+            self.assertNotEqual(bad, good)
+            with self.subTest(case=bad):
+                result = summarize([bad])
+                self.assertFalse(result["all_supplied_records_usable"])
+                self.assertIsNone(result["aggregate"])
+                self.assertEqual(result["rejection_reasons"], {"duplicate_json_key": 1})
+
+    def test_duplicate_terminal_completion_rejected(self):
+        end = ('{"schema":"cpu_trace_end_v1","code":1,"expected":1,'
+               '"attempted":1,"drained":1,"written":1,"invalid_windows":0,'
+               '"dropped_windows":0,"complete":false,"complete":true}')
+        result = summarize([json.dumps(window()), end], require_terminal=True)
+        self.assertFalse(result["terminal_verified"])
+        self.assertIsNone(result["aggregate"])
+        self.assertEqual(result["rejection_reasons"],
+                         {"duplicate_json_key": 1, "missing_terminal": 1})
+
+
     def test_privacy_and_cli(self):
         a = window()
         a["private_path"] = "/private/synthetic-path"

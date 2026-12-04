@@ -63,7 +63,7 @@ def analyze(record):
 REASONS = frozenset(("schema", "boundary", "numeric_field", "boolean_field",
                      "invalid_window", "span_limit", "span", "span_kind",
                      "span_overlap_or_bounds", "present_boundary",
-                     "missing_or_repeated_present"))
+                     "missing_or_repeated_present", "duplicate_json_key"))
 
 
 def tails(values):
@@ -72,6 +72,16 @@ def tails(values):
             "p95_ms": values[math.ceil(.95 * len(values)) - 1] / 1e6,
             "p99_ms": values[math.ceil(.99 * len(values)) - 1] / 1e6,
             "max_ms": values[-1] / 1e6}
+
+
+def unique_object(pairs):
+    """Reject ambiguous decoded JSON object keys, including nested objects."""
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate_json_key")
+        result[key] = value
+    return result
 
 
 def summarize(lines, require_terminal=False):
@@ -88,7 +98,7 @@ def summarize(lines, require_terminal=False):
             reasons["after_terminal"] += 1
             break
         try:
-            record = json.loads(line)
+            record = json.loads(line, object_pairs_hook=unique_object)
             if isinstance(record, dict) and record.get("schema") == "cpu_trace_end_v1":
                 receipt = record
                 continue
