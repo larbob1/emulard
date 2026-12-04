@@ -2,6 +2,14 @@
 
 This is the project-level navigation on main. Runtime-specific documents are maintained on the [cumulative development branch](https://github.com/larbob1/emulard/tree/dev/performance-phase6) and may describe experimental or historical candidates. Check the branch/commit before executing commands.
 
+## Maintainers
+
+- [Current snapshot, source map, and workstream links](MAINTAINERS.md)
+- [Runtime tools and existing patch order](RUNTIME-MAP.md)
+- [Development history and evidence navigation](HISTORY.md)
+- [Dated branch inventory](repository-inventory.csv)
+- [Dated open PR inventory and review hints](pull-request-inventory.csv)
+
 ## Getting started
 
 - [Main README](../README.md)

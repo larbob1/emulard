@@ -6,6 +6,18 @@ Emulard builds on [VIctory](https://github.com/fxceless/victory-fork) and is wor
 
 > **Early development:** Emulard is not ready for everyday gaming. There is no stable, ready-to-install release yet. Some games may fail to launch, show incorrect graphics, run slowly or crash.
 
+## Find your way around
+
+Developers and reviewers: start with the [maintainer guide](docs/MAINTAINERS.md) before opening the historical coordination logs.
+
+| I want to… | Start here |
+| --- | --- |
+| Try a build or report what I see | [Testing guide](docs/GETTING-STARTED.md) · [Playtest guide](docs/PLAYTEST.md) · [Open issues](https://github.com/larbob1/emulard/issues?q=is%3Aissue+is%3Aopen) |
+| See what's ready and what's still in progress | [Maintainer guide and current snapshot](docs/MAINTAINERS.md) · [30 FPS roadmap](docs/ROADMAP-30FPS.md) |
+| Find source, build instructions, or branch roles | [Developer documentation](docs/README.md) · [Branch guide](docs/BRANCHES.md) |
+| Review proposed changes | [Open PRs ready for review](https://github.com/larbob1/emulard/pulls?q=is%3Apr+is%3Aopen+draft%3Afalse) · [Open draft PRs](https://github.com/larbob1/emulard/pulls?q=is%3Apr+is%3Aopen+draft%3Atrue) |
+| Find a decision or handoff | [Coordination guide](https://github.com/larbob1/emulard/blob/coordination/coordination/START-HERE.md) · [Decision log](https://github.com/larbob1/emulard/blob/coordination/coordination/DECISIONS.md) |
+
 ## What can it do today?
 
 | Feature | Current status |
