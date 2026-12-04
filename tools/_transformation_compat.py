@@ -1,5 +1,8 @@
 """Load a relocated transformation under its original module identity."""
-from _tool_compat import _load_relocated
+if __package__:
+    from ._tool_compat import _load_relocated
+else:
+    from _tool_compat import _load_relocated
 
 
 _TRANSFORMATIONS = frozenset((

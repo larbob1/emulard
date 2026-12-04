@@ -1,6 +1,9 @@
 """Preserve the historical test loader and unittest discovery interface."""
 from pathlib import Path
-from _tool_compat import _load_relocated
+if __package__:
+    from ._tool_compat import _load_relocated
+else:
+    from _tool_compat import _load_relocated
 
 
 def _test_directory(tools, name):
