@@ -126,3 +126,94 @@ builder invokes git apply. Direct CLI invocation and new wrapper
 failure fixtures require separate review. The 29 are part of the
 remaining 100, not additional tests or passes. This note records
 static review only and does not grant execution permission.
+
+
+## Exact selected regression manifest — cycle 3
+
+This is a static preparation record, not a test receipt. The earlier owner
+scope identifies integration `08472987ffee011796d48d7c90114439a6a68908` and maintenance
+`ae06e6c80319fc893f91b4d86a893eda3756c99e`. Use those immutable code revisions, not the newer
+documentation-only branch head, for any subsequently permitted comparison.
+The manifest contains 13 baseline paths, 28 maintenance paths and 19 distinct Git blobs.
+The roster was read directly from both Git trees; staged bytes have not
+been transferred or rehashed in this cycle.
+
+### Baseline
+
+| Path | Git blob SHA-1 |
+| --- | --- |
+| `tools/benchmark_pairs.py` | `1f0c6f0da279ed58dcc28f16551943863d508902` |
+| `tools/build_runtime.py` | `31bc201ad006b304542e8b03405c1a9090d76804` |
+| `tools/ci_compile.py` | `ca4364bc49833acb3b2a550c951543c5876c57c9` |
+| `tools/cross_build.py` | `e324cbd753b2d00b032ae544d8f8d9dcccdfa3e9` |
+| `tools/frame_report.py` | `cf64f24d1a7ad938e254de6ed29f98b2ebe4d93a` |
+| `tools/readiness_report.py` | `d18d3ce82eaa35b66493215fab255e5d935a5471` |
+| `tools/test_benchmark_pairs.py` | `d1b4c463269fafa7c6ed840cf23bd08a69f30199` |
+| `tools/test_cross_build.py` | `acf06fc5053d43f836842c277bc52ae79bf00c17` |
+| `tools/test_frame_report.py` | `863f5b2548eedbb101a808b4d6c271cfee623131` |
+| `tools/test_readiness_report.py` | `db4da47e83adc93c9ec5cba83f2eb7e757e0cbe8` |
+| `tools/test_runtime_suites.py` | `02ec94c434ff8e9da9e2f70e2cd77d06798e2a7a` |
+| `tools/test_validation_plan.py` | `6dd9d6ecf627c81bb4f6c6e9d0124127d9b6dc15` |
+| `tools/test_validation_summary.py` | `08af297d3c5d5e3f51636d62d79bf8c7d039009d` |
+
+### Maintenance
+
+| Path | Git blob SHA-1 |
+| --- | --- |
+| `tests/test_benchmark_pairs.py` | `d1b4c463269fafa7c6ed840cf23bd08a69f30199` |
+| `tests/test_cross_build.py` | `acf06fc5053d43f836842c277bc52ae79bf00c17` |
+| `tests/test_frame_report.py` | `863f5b2548eedbb101a808b4d6c271cfee623131` |
+| `tests/test_readiness_report.py` | `db4da47e83adc93c9ec5cba83f2eb7e757e0cbe8` |
+| `tests/test_runtime_suites.py` | `02ec94c434ff8e9da9e2f70e2cd77d06798e2a7a` |
+| `tests/test_validation_plan.py` | `6dd9d6ecf627c81bb4f6c6e9d0124127d9b6dc15` |
+| `tests/test_validation_summary.py` | `08af297d3c5d5e3f51636d62d79bf8c7d039009d` |
+| `tools/_test_compat.py` | `4a2eee4f17813b693d6c45df11734d40ade8f5e2` |
+| `tools/_tool_compat.py` | `3a16ed1f1f11ba36a2eb42991838a4e55430680c` |
+| `tools/benchmark_pairs.py` | `ec1ed9b3fc282c1cf24dabd5603c8ac8dee48e29` |
+| `tools/benchmarking/benchmark_pairs.py` | `1f0c6f0da279ed58dcc28f16551943863d508902` |
+| `tools/benchmarking/frame_report.py` | `cf64f24d1a7ad938e254de6ed29f98b2ebe4d93a` |
+| `tools/benchmarking/readiness_report.py` | `d18d3ce82eaa35b66493215fab255e5d935a5471` |
+| `tools/build_runtime.py` | `2875a8a6e3af2a449845aabbc44734865885ffc7` |
+| `tools/build/build_runtime.py` | `758698734aa01f806011d51a6cce69ed8e8a863b` |
+| `tools/build/ci_compile.py` | `ca4364bc49833acb3b2a550c951543c5876c57c9` |
+| `tools/build/cross_build.py` | `e324cbd753b2d00b032ae544d8f8d9dcccdfa3e9` |
+| `tools/ci_compile.py` | `2875a8a6e3af2a449845aabbc44734865885ffc7` |
+| `tools/cross_build.py` | `2875a8a6e3af2a449845aabbc44734865885ffc7` |
+| `tools/frame_report.py` | `ec1ed9b3fc282c1cf24dabd5603c8ac8dee48e29` |
+| `tools/readiness_report.py` | `ec1ed9b3fc282c1cf24dabd5603c8ac8dee48e29` |
+| `tools/test_benchmark_pairs.py` | `f2a634e12f3b00a639e8a4e76c9a593ad0e01d20` |
+| `tools/test_cross_build.py` | `f2a634e12f3b00a639e8a4e76c9a593ad0e01d20` |
+| `tools/test_frame_report.py` | `f2a634e12f3b00a639e8a4e76c9a593ad0e01d20` |
+| `tools/test_readiness_report.py` | `f2a634e12f3b00a639e8a4e76c9a593ad0e01d20` |
+| `tools/test_runtime_suites.py` | `f2a634e12f3b00a639e8a4e76c9a593ad0e01d20` |
+| `tools/test_validation_plan.py` | `f2a634e12f3b00a639e8a4e76c9a593ad0e01d20` |
+| `tools/test_validation_summary.py` | `f2a634e12f3b00a639e8a4e76c9a593ad0e01d20` |
+
+### Selected call and import review
+
+- Six implementation modules depend only on standard-library imports except
+  cross_build -> build_runtime and readiness_report / benchmark_pairs ->
+  frame_report. The benchmark test also imports sample from test_frame_report.
+  Both legacy wrapper adapters are required in the candidate; no transformation
+  adapter or patch payload is imported by these selected test methods.
+- build_runtime's PATCHER is a path value at import, not a patcher import or
+  read. Its first 115 source lines are identical in the two pinned revisions,
+  including the selected test_suite and validate_paired implementations.
+  The other five selected implementation blobs match across revisions.
+- test_runtime_suites replaces build_runtime.subprocess.run; test_validation_plan
+  replaces build_runtime.test_suite and build_runtime.run. The cross-build tests
+  construct command vectors without calling the CLI. Reporting tests use supplied
+  in-memory fixtures. No real child is expected from these reviewed methods.
+- Preserve legacy tools/ import and unittest discovery identity, with both test
+  entry points present for the cross-test import. Do not use relocated CLI paths.
+- Compare exactly the seven previously listed modules and 29 declared methods
+  on each revision. Verify every materialized blob against its pinned hash,
+  retain exact observed IDs, direct exits, pass/fail/skip counts and cleanup
+  evidence; stop if the observed roster differs or an unexpected child/network
+  action occurs. The prior ordinary Python amendment is limited to the exact
+  recorded scope and does not authorize native, CI, upstream or local title work.
+  Review applicable execution authorization and the actual isolation/transfer
+  conditions before starting a further attempt. No additional test credit here.
+
+The selected scope excludes the Git line-ending fixture and all unselected
+methods. This partial manifest cannot establish full repository equivalence.
