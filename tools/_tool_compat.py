@@ -17,14 +17,36 @@ _LOCATIONS = {
 }
 
 
-def load_tool(namespace):
+def _load_relocated(
+    namespace, select_directory, entry_error, source_error, *, dont_inherit=True
+):
+    """Resolve and load an existing source using the legacy module globals."""
     tools = Path(__file__).resolve().parent
     legacy = Path(namespace["__file__"]).resolve()
-    directory = _LOCATIONS.get(legacy.name)
-    if legacy.parent != tools or directory is None:
-        raise ValueError("Unexpected legacy tool entry point")
-    source = tools / directory / legacy.name
+    if legacy.parent != tools:
+        raise ValueError(entry_error)
+    directory = select_directory(tools, legacy.name)
+    if directory is None:
+        raise ValueError(entry_error)
+    source = directory / legacy.name
     if source.resolve() != source or not source.is_file():
-        raise ValueError("Missing or redirected tool source")
-    # Retain historical module globals, imports and __file__.
-    exec(compile(source.read_bytes(), str(source), "exec", dont_inherit=True), namespace)
+        raise ValueError(source_error)
+    # Retain historical module identity and __file__, with source tracebacks.
+    exec(
+        compile(source.read_bytes(), str(source), "exec", dont_inherit=dont_inherit),
+        namespace,
+    )
+
+
+def _tool_directory(tools, name):
+    directory = _LOCATIONS.get(name)
+    return tools / directory if directory is not None else None
+
+
+def load_tool(namespace):
+    _load_relocated(
+        namespace,
+        _tool_directory,
+        "Unexpected legacy tool entry point",
+        "Missing or redirected tool source",
+    )

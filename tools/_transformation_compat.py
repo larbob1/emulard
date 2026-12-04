@@ -1,5 +1,5 @@
 """Load a relocated transformation under its original module identity."""
-from pathlib import Path
+from _tool_compat import _load_relocated
 
 
 _TRANSFORMATIONS = frozenset((
@@ -30,15 +30,14 @@ _TRANSFORMATIONS = frozenset((
 ))
 
 
+def _transformation_directory(tools, name):
+    return tools / "transformations" if name in _TRANSFORMATIONS else None
+
+
 def load_transformation(namespace):
-    tools = Path(__file__).resolve().parent
-    legacy = Path(namespace["__file__"]).resolve()
-    if legacy.parent != tools or legacy.name not in _TRANSFORMATIONS:
-        raise ValueError("Unexpected transformation entry point")
-    directory = tools / "transformations"
-    source = directory / legacy.name
-    if source.resolve() != source or not source.is_file():
-        raise ValueError("Missing or redirected transformation source")
-    # Keep historical imports, __name__, __file__, and module globals.
-    # The actual source filename is retained for diagnostics.
-    exec(compile(source.read_bytes(), str(source), "exec", dont_inherit=True), namespace)
+    _load_relocated(
+        namespace,
+        _transformation_directory,
+        "Unexpected transformation entry point",
+        "Missing or redirected transformation source",
+    )
