@@ -35,3 +35,7 @@ The performance PRs are stacked: each targets its predecessor, not main. PR #7 a
 5. Archive checkpoints with tags or retain branch refs before deleting branches. Deleting or rewriting any branch requires maintainer approval.
 
 No branch has been merged, renamed, deleted or force-pushed by this organization change.
+
+## Non-destructive cleanup review
+
+The [maintainer guide](MAINTAINERS.md) and [dated inventory](repository-inventory.csv) provide a starting point for classification, not authorization to close or delete anything. Preserve the production branch, integration candidate, stacked dependencies, unique changes, review history and exact references. An unlinked branch is not necessarily obsolete. The owner and coordinator must review the proposed disposition of each candidate before any archival, closure, merge or deletion. Existing coordination and execution rules continue to apply.
