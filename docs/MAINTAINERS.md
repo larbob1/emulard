@@ -48,9 +48,26 @@ All links below target the cumulative candidate; its tools prepare a separate pi
 | CPU and HLE | [#46](https://github.com/larbob1/emulard/issues/46) |
 | Independent review | [#55](https://github.com/larbob1/emulard/issues/55) |
 
+## Review queue — first-pass triage
+
+[Open PR inventory (CSV)](pull-request-inventory.csv) records all 174 open PRs, exact head/base commits, titles, draft states and task IDs explicitly present in titles. The inventory is a point-in-time snapshot taken before this documentation commit; the row for this PR necessarily records its prior head. Categories are navigation hints, not verified technical dispositions.
+
+| Review lane | PRs |
+| --- | --- |
+| stacked integration | 7 |
+| implementation / other review | 44 |
+| validation / evidence | 82 |
+| preserve frozen playtest | 1 |
+| design / prototype review | 35 |
+| predecessor; review successor | 2 |
+| conditional successor | 2 |
+| documentation cleanup | 1 |
+
+All 174 heads are distinct at this snapshot (0 repeated head SHAs); distinct commits can still contain overlapping work. PR [#85](https://github.com/larbob1/emulard/pull/85) explicitly proposes succeeding #73 if independently accepted, and [#86](https://github.com/larbob1/emulard/pull/86) preserves and revises #68. Review those two pairs first for possible consolidation; retain both originals until acceptance, dependent references and unique changes are checked. Keep stacked #1–#7 and frozen #18 intact. Do not equate draft status, a title match or a newer commit with supersession.
+
 ## Next cleanup decisions (proposals only)
 
-1. Classify existing PRs into active, blocked, superseded, historical, or ready for independent review. Preserve exact commits and dependencies.
+1. Use the initial triage inventory to verify actual diffs, dependencies and independent review dispositions before recommending closures. Preserve exact commits.
 2. Have the coordinator maintain one short current-status page; keep full existing history at its current references or archived only after approval.
 3. Design a behavior-preserving runtime tool reorganization, including readable source transformations and a declarative patch order. Verify identical prepared output against a lawful pinned dependency before adopting it.
 4. Consolidate reviewed changes only after applicable validation and owner approval; do not delete branches or close unresolved proposals as part of navigation cleanup.
