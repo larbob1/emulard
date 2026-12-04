@@ -14,18 +14,21 @@ Emulard builds on [VIctory](https://github.com/fxceless/victory-fork) and is wor
 bash install.sh
 ```
 
-The installer adds `~/.local/bin/emulard` for your user. To install somewhere else, pass `--prefix /path/to/directory`. The launcher uses a dedicated Proton prefix and mounts the supplied game directory read-only.
+The installer adds `~/.local/bin/emulard` for your user. If you've already installed Emulard, run `bash install.sh --upgrade`. To install somewhere else, pass `--prefix /path/to/directory`.
 
-For launch, use a 64-bit Linux desktop with Python 3, `bubblewrap`, `findmnt`, and Steam with Proton Experimental and Steam Linux Runtime 4. Supply a trusted VIctory-NVIDIA build with the `play --set` command, [Windows DXC](https://github.com/microsoft/DirectXShaderCompiler/releases) (`dxcompiler.dll` and `dxil.dll`), and your own Xbox game files. To build the tested runner revision from source, see the [VIctory-NVIDIA Linux build guide at `b97efa7`](https://git.gtahub.st/github/trustno1-coder--VIctory-NVIDIA/src/commit/b97efa7676fd67da32f7a4e55cf846034b6c117c/docs/linux-proton.md). The launcher stops when the cache drive has less than 10 GiB free. Its first launch may need additional space for private copies of Proton and the Steam runtime.
+Launch Emulard with the folder containing your own `game_scarlett_master.exe`.
 
 ```sh
-~/.local/bin/emulard --check "/path/to/game folder" \
-  --runner "/path/to/victory.exe" --dxc "/path/to/Windows DXC folder"
+~/.local/bin/emulard "/path/to/game folder"
 ```
 
-Run the same command without `--check` to start the game, or add `--preload` in place of `--check` to compile shaders before it starts. `emulard --help` lists the options for a custom Steam path, Proton build, and cache location.
+On first run, Emulard downloads and verifies VIctory-NVIDIA, Microsoft DXC, GE-Proton and Valve's Steam Linux Runtime 4 from their distributors. It includes bubblewrap through the Valve runtime and runs without a Steam client or account. The game directory is mounted read-only.
 
-This branch provides an installable launcher preview. Gameplay performance and compatibility remain experimental. Testing on one Linux PC confirmed setup and menu rendering. The 8 GB VRAM / 16 GB RAM profile is a tuning target.
+Use an x86-64 Linux desktop with Python 3, Bash, GNU tar with gzip and xz support, a working Vulkan driver, and support for unprivileged namespaces. Initial downloads total about 787 MiB. The installed dependencies and initial Proton prefix use about 2.6 GiB before compiling shaders. The launcher requires at least 10 GiB free on the state drive at launch and while running. State defaults to `~/.local/share/emulard` (or `$XDG_DATA_HOME/emulard`). To put dependencies, caches and logs on another drive, pass `--state "/path/to/launcher state"` each time.
+
+Run `emulard --setup` to download the runtime before selecting a game, `emulard --check "/path/to/game folder"` to verify the read-only mount, or add `--preload` to a normal launch to compile shaders before starting. `emulard --help` lists all options.
+
+Gameplay performance and compatibility remain experimental. The 8 GB VRAM and 16 GB RAM profile is a tuning target.
 
 ## What can it do today?
 
@@ -36,7 +39,7 @@ This branch provides an installable launcher preview. Gameplay performance and c
 | Game graphics | Incomplete; compatibility varies |
 | Performance | Approximately 2–3 FPS in an early Proton gameplay test (reported by the project owner) |
 | 30 FPS gameplay | Goal, not yet verified |
-| One-click installer | Not available |
+| Linux launcher installer | Available on the production branch |
 
 Our first major goal is **30 FPS with correct graphics and responsive controls**. An early Proton gameplay test reached approximately 2–3 FPS. This is a reported result, not a standardized benchmark or a guarantee that other systems will work.
 
@@ -44,16 +47,15 @@ Our first major goal is **30 FPS with correct graphics and responsive controls**
 
 If you just want to try Emulard, start here:
 
-1. Read the [beginner's testing guide](docs/GETTING-STARTED.md).
-2. Check [Releases](https://github.com/larbob1/emulard/releases) for any published builds. At present, this is a source-only project; building the experimental runtime requires developer tools.
-3. If you are comfortable testing unfinished software, follow the guide to select an experimental build and run a local test. Keep your existing working setup unchanged.
+Follow the Linux installation steps above or read the [beginner's testing guide](docs/GETTING-STARTED.md) for other development builds.
 
-You need a compatible 64-bit PC, an up-to-date graphics driver, and your own legally available software to test. A particular GPU or amount of RAM does not guarantee compatibility. Emulard does not include games, keys or proprietary files.
+You need a compatible 64-bit PC, a working graphics driver, and your own legally available game files to test. A particular GPU or amount of RAM does not guarantee compatibility. Emulard's downloads contain launcher components only.
 
 ## Frequently asked questions
 
-**Can I download an installer and start playing?**  
-Not yet. The source and build instructions are available, but there is no supported consumer installer.
+**Can I download an installer and start playing?**
+
+The production branch has a Linux installer for testing. It sets up the launcher automatically. The game may still run slowly, show incorrect graphics or crash.
 
 **Which games work?**  
 There will only be one.
