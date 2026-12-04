@@ -5,6 +5,31 @@ project. This branch packages and patches the read-only [VIctory fork](https://g
 runtime. It is for local development and compatibility research; it is not a
 standalone emulator or a playable release.
 
+## Maintenance branch layout
+
+This branch reorganizes existing development source; it is not an approved
+runtime release. Edit implementations in their new directories:
+
+| Area | Implementation directory |
+| --- | --- |
+| Regression tests | [tests/](tests/README.md) |
+| Source transformations | [tools/transformations/](tools/transformations/README.md) |
+| Benchmarking and reporting | [tools/benchmarking/](tools/benchmarking/README.md) |
+| Build and compilation | [tools/build/](tools/build/README.md) |
+| Validation and fixtures | [tools/validation/](tools/validation/README.md) |
+
+The original Python paths under `tools/` remain compatibility entry
+points for historical imports, commands and test discovery. Do not run
+both test directories as separate suites. Source inspections and pinned
+implementation hashes must refer to the relocated files, not their
+compatibility entry points. Patches, native probes and workflow files
+retain their original paths.
+
+The status below is inherited historical baseline context, not fresh
+measurement of the maintenance branch. Runtime and import compatibility
+remain unvalidated; this reorganization authorizes no execution, CI
+dispatch or integration merge.
+
 ## Current status
 
 The runtime builds for the Windows target and launches under Proton on Linux.

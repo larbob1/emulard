@@ -8,6 +8,10 @@ Experimental compatibility-layer development tools for x86-64 runtimes and graph
 - Three embedded Rust regression cases for interleaving, write tracking, and reset.
 - Python patcher tests and a read-only Linux compatibility preflight.
 
+## Implementation paths
+
+On the maintenance branch, see the [directory map](../README.md#maintenance-branch-layout). The original `tools/` paths below are retained as compatibility entry points; edit the relocated implementation files instead. Existing commands are documented for compatibility, not as execution authorization. Regression validation remains pending.
+
 ## Usage
 
 Run the local probe:
