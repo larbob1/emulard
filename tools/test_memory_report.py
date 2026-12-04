@@ -122,6 +122,80 @@ class MemoryReportTests(unittest.TestCase):
 
 
 class GridComparisonTests(unittest.TestCase):
+    def growth_reports(self, baseline, candidate):
+        coverage = ("memory, windows: the 3000 MB of windows lie over 2000 MB "
+                    "of title memory (the rest is memory that is in more than one "
+                    "window, and is copied once for each); host lists never reset "
+                    "since they were made: 9")
+        a = summarize([memory(capacity=n) for n in baseline] + [HOLDERS, coverage])
+        b = summarize([memory(capacity=n) for n in candidate] +
+                      [HOLDERS.replace("4096 KiB", "2048 KiB"), coverage])
+        return a, b
+
+    def test_endpoint_growth_and_unequal_starts(self):
+        cases = (
+            ([200, 400], [350, 450], 150, 50, -100),
+            ([200, 400], [200, 250], 0, -150, -150),
+            ([400, 200], [350, 300], -50, 100, 150),
+            ([200, 200], [200, 200], 0, 0, 0),
+            ([200, 700, 400], [350, 900, 450], 150, 50, -100),
+        )
+        for baseline, candidate, first, last, growth in cases:
+            with self.subTest(baseline=baseline, candidate=candidate):
+                a, b = self.growth_reports(baseline, candidate)
+                result = compare_grids(a, b, True)
+                self.assertTrue(result["comparison_usable"])
+                fields = result["groups"]["memory"]["fields"]["host_copy_mib"]
+                self.assertEqual(fields["endpoint_growth_status"], "observed_endpoints")
+                self.assertEqual(fields["baseline_first"], baseline[0])
+                self.assertEqual(fields["candidate_first"], candidate[0])
+                self.assertEqual(fields["first_difference"], first)
+                self.assertEqual(fields["baseline_last"], baseline[-1])
+                self.assertEqual(fields["candidate_last"], candidate[-1])
+                self.assertEqual(fields["last_difference"], last)
+                self.assertEqual(fields["baseline_max"], max(baseline))
+                self.assertEqual(fields["candidate_max"], max(candidate))
+                self.assertEqual(fields["max_difference"], max(candidate) - max(baseline))
+                self.assertEqual(fields["baseline_endpoint_change"], baseline[-1] - baseline[0])
+                self.assertEqual(fields["candidate_endpoint_change"], candidate[-1] - candidate[0])
+                self.assertEqual(fields["endpoint_change_difference"], growth)
+                self.assertNotIn("private-prefix", json.dumps(result))
+
+    def test_endpoint_growth_requires_two_records_in_both_arms(self):
+        for baseline, candidate in (([200], [350, 450]), ([200, 400], [350]),
+                                    ([200], [350])):
+            with self.subTest(baseline=baseline, candidate=candidate):
+                a, b = self.growth_reports(baseline, candidate)
+                result = compare_grids(a, b, True)
+                self.assertTrue(result["comparison_usable"])
+                group = result["groups"]["memory"]
+                self.assertEqual(group["baseline_records"], len(baseline))
+                self.assertEqual(group["candidate_records"], len(candidate))
+                fields = group["fields"]["host_copy_mib"]
+                self.assertEqual(fields["endpoint_growth_status"], "insufficient_records")
+                self.assertEqual(fields["first_difference"], candidate[0] - baseline[0])
+                self.assertEqual(fields["last_difference"], candidate[-1] - baseline[-1])
+                for key in ("baseline_endpoint_change", "candidate_endpoint_change",
+                            "endpoint_change_difference"):
+                    self.assertIsNone(fields[key])
+                # Single-record holder/coverage groups stay independent.
+                self.assertEqual(result["groups"]["coverage"]["fields"]["window_mib"]
+                                 ["endpoint_growth_status"], "insufficient_records")
+                self.assertEqual(result["groups"]["sweep"]["fields"], {})
+
+    def test_growth_preserves_rejection_on_unclean_groups(self):
+        for key in ("invalid_records", "descending_cumulative_records"):
+            a, b = self.growth_reports([200, 400], [350, 450])
+            b["groups"]["memory"][key] = 1
+            result = compare_grids(a, b, True)
+            self.assertFalse(result["comparison_usable"])
+            self.assertEqual(result["groups"]["memory"]["fields"], {})
+        a, b = self.growth_reports([200, 400], [350, 450])
+        result = compare_grids(a, b, False)
+        self.assertFalse(result["comparison_usable"])
+        self.assertTrue(all(not group["fields"] for group in result["groups"].values()))
+
+
     def reports(self):
         coverage = "memory, windows: the 3000 MB of windows lie over 2000 MB of title memory (the rest is memory that is in more than one window, and is copied once for each); host lists never reset since they were made: 9"
         a = summarize([memory(), HOLDERS, coverage])

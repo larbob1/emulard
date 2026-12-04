@@ -171,24 +171,36 @@ def compare_grids(baseline, candidate, confirmed=False):
             "comparison_usable": bool(usable),
             "fields": {},
         }
+        enough = a[group]["valid_records"] >= 2 and b[group]["valid_records"] >= 2
         for field in fields:
             left = a[group]["metrics"].get(field)
             right = b[group]["metrics"].get(field)
             if left is None or right is None:
                 continue
             if usable:
+                left_growth = left["last"] - left["first"] if enough else None
+                right_growth = right["last"] - right["first"] if enough else None
                 observations[group]["fields"][field] = {
                     "baseline_last": left["last"], "candidate_last": right["last"],
                     "last_difference": right["last"] - left["last"],
                     "baseline_max": left["max"], "candidate_max": right["max"],
                     "max_difference": right["max"] - left["max"],
+                    "baseline_first": left["first"],
+                    "candidate_first": right["first"],
+                    "first_difference": right["first"] - left["first"],
+                    "endpoint_growth_status": (
+                        "observed_endpoints" if enough else "insufficient_records"),
+                    "baseline_endpoint_change": left_growth,
+                    "candidate_endpoint_change": right_growth,
+                    "endpoint_change_difference": (
+                        right_growth - left_growth if enough else None),
                 }
     return {
         "operator_confirmed_matched_completed_phase": confirmed is True,
         "comparison_usable": not issues,
         "issues": issues,
         "groups": observations,
-        "note": "4096 KiB control versus 2048 KiB candidate. Operator confirmation means same build, phase, settings, tails, cache and comparable restored initial headroom; both completed the bounded phase without guard stop. Not independently verified. Last and max are separate observed samples, not synchronized or equal-duration populations. Rounded capacity and holder proxies are not physical RAM savings. No cross-group arithmetic, causal inference, or gameplay acceptance. Compare local OS RSS/swap/availability trajectory and correctness separately.",
+        "note": "4096 KiB control versus 2048 KiB candidate. Operator confirmation means same build, phase, settings, tails, cache and comparable restored initial headroom; both completed the bounded phase without guard stop. Not independently verified. First, last and max are separate observed samples, not synchronized or equal-duration populations. Endpoint growth is last minus first within each arm, reported only when both groups have at least two valid records; it is not an allocation rate. Rounded capacity and holder proxies are not physical RAM savings. No cross-group arithmetic, causal inference, or gameplay acceptance. Compare local OS RSS/swap/availability trajectory and correctness separately.",
     }
 
 
