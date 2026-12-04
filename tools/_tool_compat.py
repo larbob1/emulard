@@ -6,6 +6,14 @@ _LOCATIONS = {
     "benchmark_pairs.py": "benchmarking",
     "frame_report.py": "benchmarking",
     "readiness_report.py": "benchmarking",
+    "build_runtime.py": "build",
+    "ci_compile.py": "build",
+    "cross_build.py": "build",
+    "ci_paired_tests.py": "validation",
+    "check_copy_helpers.py": "validation",
+    "prepare_tile_replay.py": "validation",
+    "first_launch.py": "validation",
+    "dirty_policy.py": "validation",
 }
 
 
