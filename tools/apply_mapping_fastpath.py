@@ -8,7 +8,11 @@ PATH = Path("crates/victory-hle/src/modules/xmem.rs")
 
 REPLACEMENTS = (
     (
-        "    let base = address as usize;\n    let mut physical = physical();\n    // Until the pages are mapped again:",
+        (
+            "    let base = address as usize;\n"
+            "    let mut physical = physical();\n"
+            "    // Until the pages are mapped again:"
+        ),
         """    let base = address as usize;
     let mut physical = physical();
     // Only a complete, exact match may skip the host mapping operations.
@@ -40,7 +44,10 @@ REPLACEMENTS = (
     // Until the pages are mapped again:""",
     ),
     (
-        "    let ok = if alias_runs() { alias_in_runs(&mut physical, to, from, len) } else { alias_pages(&mut physical, to, from, len) };",
+        (
+            "    let ok = if alias_runs() { alias_in_runs(&mut physical, to, from, len) } e"
+            "lse { alias_pages(&mut physical, to, from, len) };"
+        ),
         """    if skip_same() && from != 0 && len != 0 && len % PAGE == 0
         && from % PAGE == 0 && to % PAGE == 0
         && from.checked_add(len).is_some() && to.checked_add(len).is_some()
