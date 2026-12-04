@@ -146,17 +146,20 @@ def main():
                 apply_patch(own / "patches" / patch, target)
             run([sys.executable, str(PATCHER.with_name("apply_pipeline_stack_patch.py")), str(target), "--apply"])
             apply_patch(own / "patches" / "paired-wave-worker-tracing.patch", target)
-            run([sys.executable, str(PATCHER.with_name("apply_mapping_fastpath.py")), str(target)])
-            run([sys.executable, str(PATCHER.with_name("apply_mapping_diff.py")), str(target)])
-            run([sys.executable, str(PATCHER.with_name("apply_texture_snapshot.py")), str(target)])
-            run([sys.executable, str(PATCHER.with_name("apply_gpu_copy_perf.py")), str(target)])
-            run([sys.executable, str(PATCHER.with_name("apply_pipeline_perf.py")), str(target)])
-            run([sys.executable, str(PATCHER.with_name("apply_disk_worker_perf.py")), str(target)])
-            run([sys.executable, str(PATCHER.with_name("apply_paired_tile_replay.py")), str(target)])
-            run([sys.executable, str(PATCHER.with_name("apply_checked_unmap.py")), str(target)])
-            run([sys.executable, str(PATCHER.with_name("apply_mapping_preflight.py")), str(target)])
-            run([sys.executable, str(PATCHER.with_name("apply_mapping_hotpath.py")), str(target)])
-            run([sys.executable, str(PATCHER.with_name("apply_alias_direct_run.py")), str(target)])
+            for script in (
+                "apply_mapping_fastpath.py",
+                "apply_mapping_diff.py",
+                "apply_texture_snapshot.py",
+                "apply_gpu_copy_perf.py",
+                "apply_pipeline_perf.py",
+                "apply_disk_worker_perf.py",
+                "apply_paired_tile_replay.py",
+                "apply_checked_unmap.py",
+                "apply_mapping_preflight.py",
+                "apply_mapping_hotpath.py",
+                "apply_alias_direct_run.py",
+            ):
+                run([sys.executable, str(PATCHER.with_name(script)), str(target)])
             run(["git", "diff", "--check"], target)
             if ns.build:
                 validate_paired(target)
@@ -195,9 +198,12 @@ def main():
             run([sys.executable, str(PATCHER.with_name("apply_fault_bitmap.py")), str(target), "--apply"])
         else:
             run([sys.executable, str(PATCHER.with_name("apply_lighting_patch.py")), str(target), "--apply", "--scalar-only"])
-        run([sys.executable, str(PATCHER.with_name("apply_wave_patch.py")), str(target), "--apply"])
-        run([sys.executable, str(PATCHER.with_name("apply_builder_patch.py")), str(target), "--apply"])
-        run([sys.executable, str(PATCHER.with_name("apply_pipeline_stack_patch.py")), str(target), "--apply"])
+        for script in (
+            "apply_wave_patch.py",
+            "apply_builder_patch.py",
+            "apply_pipeline_stack_patch.py",
+        ):
+            run([sys.executable, str(PATCHER.with_name(script)), str(target), "--apply"])
         dot = [sys.executable, str(PATCHER.with_name("apply_dot_patch.py")), str(target), "--apply"]
         if ns.lighting_memory:
             dot.append("--lighting-memory")
@@ -206,56 +212,71 @@ def main():
         if ns.lighting_memory:
             heap.append("--lighting-memory")
         run(heap, target)
-        run([sys.executable, str(PATCHER.with_name("apply_relative_patch.py")), str(target), "--apply"])
-        run([sys.executable, str(PATCHER.with_name("apply_iterative_bool_patch.py")), str(target), "--apply"])
+        for script in (
+            "apply_relative_patch.py",
+            "apply_iterative_bool_patch.py",
+        ):
+            run([sys.executable, str(PATCHER.with_name(script)), str(target), "--apply"])
         apply_patch(own / "patches" / "predicate-iterative.patch", target)
         run([sys.executable, str(PATCHER.with_name("apply_divergent_wave_retry_patch.py")), str(target), "--apply"])
-        apply_patch(own / "patches" / "presentx-multiplane.patch", target)
-        apply_patch(own / "patches" / "array-lod.patch", target)
-        apply_patch(own / "patches" / "signature-interpolation.patch", target)
-        apply_patch(own / "patches" / "indexed-buffer-descriptors.patch", target)
+        for patch in (
+            "presentx-multiplane.patch",
+            "array-lod.patch",
+            "signature-interpolation.patch",
+            "indexed-buffer-descriptors.patch",
+        ):
+            apply_patch(own / "patches" / patch, target)
         # Belobug 8629211 and fxceless 8dd30ab, adapted to the pinned runtime.
-        apply_patch(own / "patches" / "belobug-integer-blend.patch", target)
-        apply_patch(own / "patches" / "fxceless-shared-exponent-target.patch", target)
-        apply_patch(own / "patches" / "wine-disk-backed-memory.patch", target)
-        apply_patch(own / "patches" / "wine-reuse-page-placeholders.patch", target)
-        apply_patch(own / "patches" / "belobug-wave32-tiled-shadows.patch", target)
-        apply_patch(own / "patches" / "pipeline-isolation.patch", target)
-        apply_patch(own / "patches" / "pipeline-worker-tracing.patch", target)
+        for patch in (
+            "belobug-integer-blend.patch",
+            "fxceless-shared-exponent-target.patch",
+            "wine-disk-backed-memory.patch",
+            "wine-reuse-page-placeholders.patch",
+            "belobug-wave32-tiled-shadows.patch",
+            "pipeline-isolation.patch",
+            "pipeline-worker-tracing.patch",
+        ):
+            apply_patch(own / "patches" / patch, target)
         run(["git", "diff", "--check"], target)
         if ns.build:
             if ns.lighting_memory:
-                run(["cargo", "test", "--locked", "-p", "victory-gpu", "fault_bitmap_tests"], target)
-                run(["cargo", "test", "--locked", "-p", "victory-gpu", "fault_recovery_batch_tests"], target)
-                run(["cargo", "test", "--locked", "-p", "victory-gpu", "mapping_retry_tests"], target)
-                run(["cargo", "test", "--locked", "-p", "victory-gpu", "scoped_fault_bitmap_tests"], target)
-            run(["cargo", "test", "--locked", "-p", "victory-gpu", "raw_copy_progress_tests"], target)
-            run(["cargo", "test", "--locked", "-p", "victory-gpu", "directory_range_tests"], target)
-            run(["cargo", "test", "--locked", "-p", "victory-gpu", "query_range_tests"], target)
-            run(["cargo", "test", "--locked", "-p", "victory-gpu", "scratch_limit_tests"], target)
-            run(["cargo", "test", "--locked", "-p", "victory-gpu", "write_index_tests"], target)
-            run(["cargo", "test", "--locked", "-p", "victory-shader", "wave_retry_policy_tests"], target)
-            run(["cargo", "test", "--locked", "-p", "victory-gpu", "wave_cache_key_tests"], target)
-            run(["cargo", "test", "--locked", "-p", "victory-shader", "raw_scalar_base_global_access_lowers"], target)
-            run(["cargo", "test", "--locked", "-p", "victory-shader", "packed_byte_dot_lowering"], target)
-            run(["cargo", "test", "--locked", "-p", "victory-shader", "signed_mad_result_lowering"], target)
-            run(["cargo", "test", "--locked", "-p", "victory-shader", "accumulating_byte_dot_lowering"], target)
-            run(["cargo", "test", "--locked", "-p", "victory-shader", "accumulating_dot_reads_its_destination_as_an_operand"], target)
-            run(["cargo", "test", "--locked", "-p", "victory-shader", "a_descriptor_of_numbers_is_title_memory_read_through_the_directory"], target)
-            run(["cargo", "test", "--locked", "-p", "victory-shader", "packed_half_dot_lowering"], target)
-            run(["cargo", "test", "--locked", "-p", "victory-shader", "local_relative_index_bounds_are_conservative"], target)
-            run(["cargo", "test", "--locked", "-p", "victory-shader", "raw_compare_exchange_lowering"], target)
-            run(["cargo", "test", "--locked", "-p", "victory-shader", "positive_mask_tests"], target)
-            run(["cargo", "test", "--locked", "-p", "victory-shader", "wave_tail_tests"], target)
-            run(["cargo", "test", "--locked", "-p", "victory-shader", "unpaired_host_wave_lowers_without_partner"], target)
-            run(["cargo", "test", "--locked", "-p", "victory-shader", "split_wave_backward_permute_lowers"], target)
-            run(["cargo", "test", "--locked", "-p", "victory-gpu", "snapshot_reservation_tests"], target)
-            run(["cargo", "test", "--locked", "-p", "victory-gpu", "idle_snapshot_pool_tests"], target)
-            run(["cargo", "test", "--locked", "-p", "victory-gpu", "snapshot_coverage_tests"], target)
-            run(["cargo", "test", "--locked", "-p", "victory-gpu", "worker_limit_tests"], target)
-            run(["cargo", "test", "--locked", "-p", "victory-gpu", "startup_worker_tests"], target)
-            run(["cargo", "test", "--locked", "-p", "victory-gpu", "texture_budget_tests"], target)
-            run(["cargo", "test", "--locked", "-p", "victory-gpu", "integer_blend_tests"], target)
+                for package, suite in (
+                    ("victory-gpu", "fault_bitmap_tests"),
+                    ("victory-gpu", "fault_recovery_batch_tests"),
+                    ("victory-gpu", "mapping_retry_tests"),
+                    ("victory-gpu", "scoped_fault_bitmap_tests"),
+                ):
+                    run(["cargo", "test", "--locked", "-p", package, suite], target)
+            for package, suite in (
+                ("victory-gpu", "raw_copy_progress_tests"),
+                ("victory-gpu", "directory_range_tests"),
+                ("victory-gpu", "query_range_tests"),
+                ("victory-gpu", "scratch_limit_tests"),
+                ("victory-gpu", "write_index_tests"),
+                ("victory-shader", "wave_retry_policy_tests"),
+                ("victory-gpu", "wave_cache_key_tests"),
+                ("victory-shader", "raw_scalar_base_global_access_lowers"),
+                ("victory-shader", "packed_byte_dot_lowering"),
+                ("victory-shader", "signed_mad_result_lowering"),
+                ("victory-shader", "accumulating_byte_dot_lowering"),
+                ("victory-shader", "accumulating_dot_reads_its_destination_as_an_operand"),
+                ("victory-shader", "a_descriptor_of_numbers_is_title_memory_read_through_the_directory"),
+                ("victory-shader", "packed_half_dot_lowering"),
+                ("victory-shader", "local_relative_index_bounds_are_conservative"),
+                ("victory-shader", "raw_compare_exchange_lowering"),
+                ("victory-shader", "positive_mask_tests"),
+                ("victory-shader", "wave_tail_tests"),
+                ("victory-shader", "unpaired_host_wave_lowers_without_partner"),
+                ("victory-shader", "split_wave_backward_permute_lowers"),
+                ("victory-gpu", "snapshot_reservation_tests"),
+                ("victory-gpu", "idle_snapshot_pool_tests"),
+                ("victory-gpu", "snapshot_coverage_tests"),
+                ("victory-gpu", "worker_limit_tests"),
+                ("victory-gpu", "startup_worker_tests"),
+                ("victory-gpu", "texture_budget_tests"),
+                ("victory-gpu", "integer_blend_tests"),
+            ):
+                run(["cargo", "test", "--locked", "-p", package, suite], target)
             build_binaries(target)
         else:
             print("Patched source prepared; compilation not attempted.")
